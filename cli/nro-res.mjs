@@ -30,7 +30,9 @@ function createTcpTransport(host, port, timeoutMs) {
       if (!settled) {
         settled = true;
         socket.destroy();
-        reject(new Error(`Kết nối ${host}:${port} quá thời gian (${timeoutMs}ms)`));
+        const err = new Error(`Kết nối ${host}:${port} quá thời gian (${timeoutMs}ms)`);
+        err.code = 'ETIMEDOUT';
+        reject(err);
       }
     }, timeoutMs);
 
@@ -65,6 +67,7 @@ function createTcpTransport(host, port, timeoutMs) {
 
     socket.on('timeout', () => {
       const err = new Error('Socket đọc quá thời gian chờ');
+      err.code = 'ETIMEDOUT';
       for (const cb of errorHandlers) cb(err);
       socket.destroy();
     });
@@ -73,7 +76,9 @@ function createTcpTransport(host, port, timeoutMs) {
       if (!settled) {
         settled = true;
         clearTimeout(timer);
-        reject(new Error(`Kết nối ${host}:${port} lỗi: ${err.message}`));
+        const wrapped = new Error(`Kết nối ${host}:${port} lỗi: ${err.message}`);
+        wrapped.code = err.code;
+        reject(wrapped);
         return;
       }
       for (const cb of errorHandlers) cb(err);
@@ -230,12 +235,25 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     return 0;
   }
 
+  let eventInputs = {};
+  if (env.GITHUB_EVENT_PATH) {
+    try {
+      const eventJson = JSON.parse(await fs.readFile(env.GITHUB_EVENT_PATH, 'utf8'));
+      eventInputs = eventJson?.inputs || {};
+      if (eventInputs.password) {
+        console.log(`::add-mask::${eventInputs.password}`);
+      }
+    } catch {
+      // ignore if unreadable
+    }
+  }
+
   const raw = {
     host: args.host ?? env.NRO_HOST ?? '',
     port: args.port ?? env.NRO_PORT ?? 14445,
     byAccount: (args.mode ?? env.NRO_MODE ?? 'session').toLowerCase() === 'account',
-    user: args.user ?? env.NRO_USER ?? '',
-    pass: args.pass ?? env.NRO_PASS ?? '',
+    user: args.user ?? (eventInputs.username || env.NRO_USER) ?? '',
+    pass: args.pass ?? (eventInputs.password || env.NRO_PASS) ?? '',
     version: args.version ?? env.NRO_VERSION ?? DEFAULT_VERSIONS[0],
   };
 

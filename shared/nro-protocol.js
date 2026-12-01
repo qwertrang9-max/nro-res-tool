@@ -79,7 +79,6 @@ export function isRetryableError(err) {
     code === 'ECONNREFUSED' ||
     code === 'ETIMEDOUT' ||
     code === 'EPIPE' ||
-    code === 'ENOTFOUND' ||
     code === 'EHOSTUNREACH'
   );
 }

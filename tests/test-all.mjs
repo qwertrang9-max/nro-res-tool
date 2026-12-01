@@ -395,6 +395,7 @@ async function testBridgeEndToEnd() {
     assert.deepEqual(saved.get('x1/icon/2.png'), SAMPLE_PNG);
     console.log('✓ WebSocket-to-TCP Bridge E2E pull + Origin check passed');
   } finally {
+    bridgeServer.closeAllConnections?.();
     bridgeServer.close();
     nroServer.close();
   }
@@ -403,23 +404,25 @@ async function testBridgeEndToEnd() {
 async function testLocalAppServer() {
   const appServer = await startLocalAppServer({ port: 0, quiet: true });
   const port = appServer.address().port;
+  const opts = { headers: { Connection: 'close' } };
   try {
-    const resHome = await fetch(`http://127.0.0.1:${port}/`);
+    const resHome = await fetch(`http://127.0.0.1:${port}/`, opts);
     assert.equal(resHome.status, 200);
     const html = await resHome.text();
     assert.ok(html.includes('NRO Res Tool'));
 
-    const resProto = await fetch(`http://127.0.0.1:${port}/shared/nro-protocol.js`);
+    const resProto = await fetch(`http://127.0.0.1:${port}/shared/nro-protocol.js`, opts);
     assert.equal(resProto.status, 200);
 
-    const resTraversal = await fetch(`http://127.0.0.1:${port}/../etc/passwd`);
+    const resTraversal = await fetch(`http://127.0.0.1:${port}/../etc/passwd`, opts);
     assert.equal(resTraversal.status, 404);
 
-    const resSecret = await fetch(`http://127.0.0.1:${port}/package.json`);
+    const resSecret = await fetch(`http://127.0.0.1:${port}/package.json`, opts);
     assert.equal(resSecret.status, 404);
 
     console.log('✓ Local App Server static allowlist & traversal protection passed');
   } finally {
+    appServer.closeAllConnections?.();
     appServer.close();
   }
 }

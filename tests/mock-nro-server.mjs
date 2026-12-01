@@ -29,8 +29,11 @@ export function startMockNroServer({
   dropAfterFirstIcon = false,
 } = {}) {
   let droppedOnce = false;
+  const activeSockets = new Set();
 
   const server = net.createServer((socket) => {
+    activeSockets.add(socket);
+    socket.on('close', () => activeSockets.delete(socket));
     socket.setNoDelay(true);
     let key = null;
     let hasKey = false;
@@ -263,6 +266,15 @@ export function startMockNroServer({
       }
     });
   });
+
+  const origClose = server.close.bind(server);
+  server.close = (cb) => {
+    for (const s of activeSockets) {
+      s.destroy();
+    }
+    activeSockets.clear();
+    return origClose(cb);
+  };
 
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {

@@ -79,19 +79,15 @@ jobs:
           NRO_HOST: ${{ inputs.host }}
           NRO_PORT: ${{ inputs.port }}
           NRO_MODE: ${{ inputs.mode }}
-          NRO_USER: ${{ inputs.username || secrets.NRO_USER }}
-          NRO_PASS: ${{ inputs.password || secrets.NRO_PASS }}
+          NRO_USER: ${{ secrets.NRO_USER }}
+          NRO_PASS: ${{ secrets.NRO_PASS }}
           NRO_ZOOMS: ${{ inputs.zooms }}
           NRO_TYPES: ${{ inputs.types }}
           NRO_RANGES: ${{ inputs.ranges }}
           NRO_IMG_NAMES: ${{ inputs.img_names }}
           NRO_ADVANCED: ${{ inputs.advanced }}
           NRO_OUT: ./res
-        run: |
-          if [ -n "${NRO_PASS:-}" ]; then
-            echo "::add-mask::$NRO_PASS"
-          fi
-          node cli/nro-res.mjs
+        run: node cli/nro-res.mjs
 
       - name: Tải lên Artifact ZIP (nro-res-${{ github.run_number }})
         if: always()

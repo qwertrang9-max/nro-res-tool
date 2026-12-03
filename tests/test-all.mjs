@@ -21,7 +21,7 @@ import {
   resolveServerTarget,
   versionNumber,
 } from '../shared/nro-protocol.js';
-import { buildZip, readZip } from '../shared/zip.js';
+import { buildZip, buildZipParts, readZip } from '../shared/zip.js';
 import { SAMPLE_PNG, startMockNroServer, startMockWsNroServer } from './mock-nro-server.mjs';
 
 function testProtocolPrimitives() {
@@ -50,9 +50,14 @@ function testProtocolPrimitives() {
   assert.ok(DEFAULT_VERSIONS.includes('Pc platform xxx|2.6.7'));
   const names = generateImgByNameList(['z_custom', 'mount_0'], true);
   assert.ok(names.includes('mount_0_0'));
+  assert.ok(names.includes('mount_100'));
   assert.ok(names.includes('aura_off'));
   assert.ok(names.includes('aura_on_2'));
-  assert.ok(names.includes('Skills_60_4_8'));
+  assert.ok(names.includes('aura_104_0'));
+  assert.ok(names.includes('aura_120_2'));
+  assert.ok(names.includes('set_eff_50_2'));
+  assert.ok(names.includes('hat_sau_40_2'));
+  assert.ok(names.includes('Skills_70_4_8'));
   assert.ok(names.includes('z_custom'));
   // Ensure ordinal sorting
   for (let i = 1; i < names.length; i++) {
@@ -693,6 +698,73 @@ async function testBridgeWsToWsProxy() {
   }
 }
 
+async function testResilienceRecoveryAndSentinelFilter() {
+  const { server, port, wsUrl } = await startMockWsNroServer({
+    requireAccount: false,
+    dummyImgByName: true,
+    dropOnceBgItemId: 2,
+    dropFirstImgSourcesEnd: true,
+  });
+
+  try {
+    const saved = new Map();
+    const logs = [];
+    const puller = new NroPuller({
+      options: normalizeOptions({
+        host: wsUrl,
+        port,
+        zooms: [true, false, false, false],
+        imgSources: true,
+        imgByName: true,
+        namesAll: false,
+        names: ['aura_104_0', 'missing_dummy_1', 'missing_dummy_2'],
+        icon: false,
+        bgItem: true,
+        bgItemFrom: 1,
+        bgItemTo: 2,
+        effect: false,
+        mob: false,
+        timeout: 500,
+        reconnectWait: 1,
+        sendDelay: 1,
+      }),
+      zoom: 1,
+      part: 0,
+      parts: 1,
+      createTransport: (host, p, timeoutMs) =>
+        createWebSocketTransport(resolveServerTarget(host, p).url, timeoutMs, globalThis.WebSocket),
+      onSave: async ({ path: p, data }) => saved.set(p, data),
+      onLog: (m) => logs.push(m),
+    });
+
+    await puller.run();
+    assert.deepEqual(saved.get('x1/ImgSources/ui ; logo_test.png'), SAMPLE_PNG);
+    assert.deepEqual(saved.get('x1/ImgSources/panel_bg.png'), SAMPLE_PNG);
+    assert.deepEqual(saved.get('x1/ImgByName/aura_104_0_4.png'), SAMPLE_PNG);
+    assert.equal(saved.has('x1/ImgByName/missing_dummy_1_1.png'), false);
+    assert.equal(saved.has('x1/ImgByName/missing_dummy_2_1.png'), false);
+    assert.deepEqual(saved.get('x1/bgItem/1.png'), SAMPLE_PNG);
+    assert.deepEqual(saved.get('x1/bgItem/2.png'), SAMPLE_PNG);
+    assert.equal(puller.stats.saved, 5, `Expected 5 saved files (no ImgSources duplicate count), got ${puller.stats.saved}, logs=${logs.join('; ')}`);
+    assert.equal(puller.stats.missing, 2, `Expected 2 dummy missing items, got ${puller.stats.missing}`);
+    assert.equal(puller.stats.failed, 0);
+
+    // Also verify buildZipParts chunk assembly matches readZip
+    const { parts, totalSize } = await buildZipParts(
+      [{ path: 'x1/bgItem/2.png', data: SAMPLE_PNG }],
+      { compress: false }
+    );
+    const merged = Buffer.concat(parts.map((c) => Buffer.from(c)));
+    assert.equal(merged.length, totalSize);
+    const readBack = await readZip(new Uint8Array(merged));
+    assert.equal(readBack.length, 1);
+    assert.deepEqual(readBack[0].data, SAMPLE_PNG);
+    console.log('✓ Resilience recovery (ImgSources EOF retry, ImgByName sentinel filter, neighbor-drop recovery, buildZipParts) passed');
+  } finally {
+    server.close();
+  }
+}
+
 async function main() {
   testProtocolPrimitives();
   testFragmentedSessionStream();
@@ -702,6 +774,7 @@ async function main() {
   await testBridgeEndToEnd();
   await testSvBangQuirksAndWebSocketEndToEnd();
   await testBridgeWsToWsProxy();
+  await testResilienceRecoveryAndSentinelFilter();
   await testLocalAppServer();
   console.log('\nAll tests passed!');
 }

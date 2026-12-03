@@ -63,7 +63,7 @@ node cli/nro-res.mjs \
   --mode session \
   --zooms 1,2,3,4 \
   --types ImgSources,ImgByName,Icon,BgItem,Mob \
-  --ranges icon:0-32767,bgItem:0-800,mob:0-150 \
+  --ranges icon:0-32767,bgItem:0-1800,mob:0-150 \
   --send-delay 22 \
   --sequential 1 \
   --out ./res \

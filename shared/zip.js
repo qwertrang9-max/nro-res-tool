@@ -112,7 +112,7 @@ function shouldDeflatePath(path) {
  * Build a standard ZIP archive from `{ path, data }` entries.
  * Uses Store (0) for PNGs/already-compressed files and Deflate (8) for data/text files when beneficial.
  */
-export async function buildZip(entries, { compress = true, onProgress } = {}) {
+export async function buildZipParts(entries, { compress = true, onProgress } = {}) {
   const localRecords = [];
   let offset = 0;
   const { dosTime, dosDate } = toDosTimeDate();
@@ -268,25 +268,28 @@ export async function buildZip(entries, { compress = true, onProgress } = {}) {
   eocdDv.setUint16(20, 0, true); // Comment len
 
   const totalSize = offset + centralSize + zip64TrailerSize + eocd.length;
-  const out = new Uint8Array(totalSize);
-  let pos = 0;
+  const parts = [];
   for (const rec of localRecords) {
-    out.set(rec.localHeader, pos);
-    pos += rec.localHeader.length;
-    out.set(rec.payload, pos);
-    pos += rec.payload.length;
+    parts.push(rec.localHeader, rec.payload);
   }
   for (const ch of centralChunks) {
-    out.set(ch, pos);
-    pos += ch.length;
+    parts.push(ch);
   }
   if (zip64Eocd && zip64Locator) {
-    out.set(zip64Eocd, pos);
-    pos += zip64Eocd.length;
-    out.set(zip64Locator, pos);
-    pos += zip64Locator.length;
+    parts.push(zip64Eocd, zip64Locator);
   }
-  out.set(eocd, pos);
+  parts.push(eocd);
+  return { parts, totalSize };
+}
+
+export async function buildZip(entries, opts = {}) {
+  const { parts, totalSize } = await buildZipParts(entries, opts);
+  const out = new Uint8Array(totalSize);
+  let pos = 0;
+  for (const chunk of parts) {
+    out.set(chunk, pos);
+    pos += chunk.length;
+  }
   return out;
 }
 

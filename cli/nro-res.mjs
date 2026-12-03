@@ -16,7 +16,7 @@ import {
   normalizeOptions,
   resolveServerTarget,
 } from '../shared/nro-protocol.js';
-import { buildZip } from '../shared/zip.js';
+import { buildZipParts } from '../shared/zip.js';
 
 function createTcpTransport(host, port, timeoutMs) {
   return new Promise((resolve, reject) => {
@@ -378,21 +378,43 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     zoomGroups.push(group);
   }
 
+  let lastProgressLog = '';
+  const progressTimer = setInterval(() => {
+    const parts = [];
+    for (const [z, infos] of zoomStates.entries()) {
+      for (let i = 0; i < infos.length; i++) {
+        const info = infos[i];
+        if (!info || info.text === 'Chờ' || info.text === 'Hoàn tất') continue;
+        parts.push(`x${z}#${i + 1}:${info.text} (lưu=${info.saved}, thiếu=${info.missing}, lỗi=${info.failed})`);
+      }
+    }
+    const line = parts.join(' | ');
+    if (line && line !== lastProgressLog) {
+      lastProgressLog = line;
+      console.log(`[Tiến độ] ${line}`);
+    }
+  }, 15000);
+  if (progressTimer.unref) progressTimer.unref();
+
   const results = [];
-  if (options.sequentialZooms) {
-    for (const group of zoomGroups) {
-      if (cancelled) break;
-      const batch = await Promise.allSettled(group.map((p) => p.run()));
-      results.push(...batch);
+  try {
+    if (options.sequentialZooms) {
+      for (const group of zoomGroups) {
+        if (cancelled) break;
+        const batch = await Promise.allSettled(group.map((p) => p.run()));
+        results.push(...batch);
+      }
+    } else {
+      for (const group of zoomGroups) {
+        for (const p of group) tasks.push(p.run());
+      }
+      results.push(...(await Promise.allSettled(tasks)));
     }
-  } else {
-    for (const group of zoomGroups) {
-      for (const p of group) tasks.push(p.run());
-    }
-    results.push(...(await Promise.allSettled(tasks)));
+  } finally {
+    clearInterval(progressTimer);
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
   }
-  process.removeListener('SIGINT', onSignal);
-  process.removeListener('SIGTERM', onSignal);
 
   let totalSaved = 0;
   let totalMissing = 0;
@@ -427,10 +449,17 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     const entries = Array.from(savedFiles.entries())
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([p, data]) => ({ path: p, data }));
-    const zipBytes = await buildZip(entries, { compress: true });
+    const { parts, totalSize } = await buildZipParts(entries, { compress: true });
     await fs.mkdir(path.dirname(zipPath), { recursive: true });
-    await fs.writeFile(zipPath, zipBytes);
-    console.log(`[NroResTool] Đã đóng gói ZIP: ${zipPath} (${entries.length} file, ${(zipBytes.length / 1024).toFixed(1)} KB)`);
+    const fh = await fs.open(zipPath, 'w');
+    try {
+      for (const chunk of parts) {
+        if (chunk.length > 0) await fh.write(chunk);
+      }
+    } finally {
+      await fh.close();
+    }
+    console.log(`[NroResTool] Đã đóng gói ZIP: ${zipPath} (${entries.length} file, ${(totalSize / 1024).toFixed(1)} KB)`);
   }
 
   const summaryPath = args.summary ?? env.GITHUB_STEP_SUMMARY;

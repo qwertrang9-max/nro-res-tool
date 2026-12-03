@@ -29,8 +29,13 @@ export function startMockNroServer({
   validPass = 'secret123',
   dropAfterFirstIcon = false,
   mobQuirkBang = false,
+  dummyImgByName = false,
+  dropOnceBgItemId = -1,
+  dropFirstImgSourcesEnd = false,
 } = {}) {
   let droppedOnce = false;
+  let droppedBgOnce = false;
+  let droppedImgSourcesOnce = false;
   const activeSockets = new Set();
 
   const server = net.createServer((socket) => {
@@ -150,6 +155,11 @@ export function startMockNroServer({
               .raw(SAMPLE_PNG)
               .data()
           );
+          if (dropFirstImgSourcesEnd && !droppedImgSourcesOnce) {
+            droppedImgSourcesOnce = true;
+            setTimeout(() => socket.destroy(), 10);
+            return;
+          }
           sendMsg(
             -74,
             new NroWriter()
@@ -166,15 +176,28 @@ export function startMockNroServer({
 
       if (msg.command === 66) {
         const name = msg.reader().utf();
-        if (name === 'mount_0_0' || name === 'Skills_1_1_1' || name === 'custom_hero') {
+        if (
+          name === 'mount_0_0' ||
+          name === 'Skills_1_1_1' ||
+          name === 'custom_hero' ||
+          name === 'aura_104_0'
+        ) {
           sendMsg(
             66,
             new NroWriter()
               .utf(name)
-              .byte(0)
+              .byte(name === 'aura_104_0' ? 4 : 0)
               .int(SAMPLE_PNG.length)
               .raw(SAMPLE_PNG)
               .data()
+          );
+        } else if (dummyImgByName) {
+          const dummyPng = new Uint8Array([
+            0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+          ]);
+          sendMsg(
+            66,
+            new NroWriter().utf(name).byte(1).int(dummyPng.length).raw(dummyPng).data()
           );
         }
         return;
@@ -199,6 +222,10 @@ export function startMockNroServer({
       if (msg.command === -32) {
         const id = msg.reader().ushort();
         if (id >= 1 && id <= 2) {
+          if (id === dropOnceBgItemId && !droppedBgOnce) {
+            droppedBgOnce = true;
+            return;
+          }
           sendMsg(
             -32,
             new NroWriter().short(id).int(SAMPLE_PNG.length).raw(SAMPLE_PNG).data()

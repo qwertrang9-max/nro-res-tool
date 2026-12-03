@@ -9,7 +9,7 @@ import {
   normalizeOptions,
   resolveServerTarget,
 } from './shared/nro-protocol.js';
-import { buildZip, readZip } from './shared/zip.js';
+import { buildZipParts, readZip } from './shared/zip.js';
 
 const STORAGE_KEY_SETTINGS = 'nro_res_tool_settings_v1';
 const STORAGE_KEY_TOKEN = 'nro_res_tool_gh_token_v1';
@@ -282,7 +282,7 @@ function applyServerPreset(preset) {
   $('numIconFrom').value = '0';
   $('numIconTo').value = '32767';
   $('numBgItemFrom').value = '0';
-  $('numBgItemTo').value = '800';
+  $('numBgItemTo').value = '1800';
   $('numMobFrom').value = '0';
   $('numMobTo').value = '150';
   $('numWindow').value = '120';
@@ -1441,11 +1441,11 @@ function renderInspector(entry) {
 
 async function exportEntriesAsZip(entries, filename) {
   if (entries.length === 0) return;
-  const zipBytes = await buildZip(
+  const { parts } = await buildZipParts(
     entries.map((e) => ({ path: e.path, data: e.data })),
     { compress: true }
   );
-  triggerDownloadBlob(new Blob([zipBytes], { type: 'application/zip' }), filename);
+  triggerDownloadBlob(new Blob(parts, { type: 'application/zip' }), filename);
 }
 
 // --- Event Wiring ---

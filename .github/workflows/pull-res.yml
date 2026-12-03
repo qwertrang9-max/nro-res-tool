@@ -41,7 +41,7 @@ on:
         default: "ImgSources,ImgByName,Icon,BgItem,Effect,Mob"
         type: string
       ranges:
-        description: "Dải ID (VD: icon:0-32767,bgItem:0-800,effect:0-1100,mob:0-150)"
+        description: "Dải ID (VD: icon:0-32767,bgItem:0-1800,effect:0-1100,mob:0-150)"
         required: false
         default: "icon:0-18000,bgItem:0-400,effect:0-1100,mob:0-120"
         type: string
@@ -63,7 +63,7 @@ jobs:
   pull-resources:
     name: Kéo Res (${{ inputs.host }}:${{ inputs.port }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Kiểm tra mã nguồn tool

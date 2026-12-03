@@ -530,6 +530,7 @@ export class NroSession {
     this._waiter = null;
     this._closed = false;
     this._closeReason = null;
+    this.lastByteAt = Date.now();
 
     this.transport.onData((chunk) => this._onChunk(chunk));
     this.transport.onClose(() => this._onTransportClosed('Server đã đóng kết nối'));
@@ -608,6 +609,7 @@ export class NroSession {
 
   _onChunk(chunk) {
     if (this._closed) return;
+    this.lastByteAt = Date.now();
     try {
       this._appendBytes(chunk);
       while (true) {
@@ -833,24 +835,28 @@ export function generateImgByNameList(customNames = [], namesAll = true) {
     for (const extra of ['aura_off', 'aura_off_2', 'aura_on', 'aura_on_2']) {
       set.add(extra);
     }
-    for (let i = 0; i <= 80; i++) {
+    for (let i = 0; i <= 100; i++) {
       set.add(`mount_${i}`);
       for (let j = 0; j <= 2; j++) {
         set.add(`mount_${i}_${j}`);
       }
     }
-    for (let k = 0; k <= 30; k++) {
+    for (let k = 0; k <= 120; k++) {
       for (let l = 0; l <= 2; l++) {
         set.add(`aura_${k}_${l}`);
+      }
+    }
+    for (let k = 0; k <= 50; k++) {
+      for (let l = 0; l <= 2; l++) {
         set.add(`set_eff_${k}_${l}`);
       }
     }
-    for (let m = 0; m <= 20; m++) {
+    for (let m = 0; m <= 40; m++) {
       for (let n = 0; n <= 2; n++) {
         set.add(`hat_sau_${m}_${n}`);
       }
     }
-    for (let s = 0; s <= 60; s++) {
+    for (let s = 0; s <= 70; s++) {
       for (let lvl = 0; lvl <= 4; lvl++) {
         for (let fr = 0; fr <= 8; fr++) {
           set.add(`Skills_${s}_${lvl}_${fr}`);
@@ -897,11 +903,11 @@ function samplePayloads(ids, buildPayload) {
 
 function imgByNameSamples(customNames, allNames) {
   const popular = [
-    'mount_0_0', 'mount_3_0', 'mount_10_0', 'mount_40_0', 'mount_80_0', 'mount_5',
-    'aura_0_0', 'aura_5_0', 'aura_30_0', 'set_eff_0_0', 'set_eff_5_0', 'set_eff_30_0',
-    'hat_sau_0_0', 'hat_sau_20_0', 'Skills_1_1_1', 'Skills_5_2_3', 'Skills_10_2_0',
-    'Skills_16_3_2', 'Skills_24_2_0', 'Skills_30_2_5', 'Skills_45_3_0', 'Skills_60_4_0',
-    'banner_0', 'banner_20', 'log_0', 'log_20',
+    'mount_0_0', 'mount_15_0', 'mount_45_0', 'mount_80_0', 'mount_5',
+    'aura_0_0', 'aura_15_0', 'aura_35_0', 'aura_50_0', 'aura_80_0', 'aura_95_0',
+    'set_eff_4_0', 'set_eff_7_0', 'hat_sau_0_0', 'hat_sau_20_0',
+    'Skills_1_1_1', 'Skills_5_2_3', 'Skills_10_2_0', 'Skills_24_1_0', 'Skills_25_1_0',
+    'Skills_45_3_0', 'banner_0', 'log_0',
   ];
   const out = [];
   for (const name of customNames) {
@@ -990,6 +996,14 @@ export function normalizeOptions(input = {}) {
 
 const yieldLoop = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+function bytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Worker pulling one zoom slice (part / parts) using a pluggable transport factory.
  */
@@ -1025,6 +1039,7 @@ export class NroPuller {
 
     // Track completed phases/keys across auto-reconnects
     this.doneImgSources = false;
+    this._imgSourcesSawNoEndOnce = false;
     this.doneStages = new Set();
     this.doneIdsByLabel = new Map();
     this.savedPaths = new Set();
@@ -1073,11 +1088,13 @@ export class NroPuller {
     }
   }
 
-  async _saveFile(path, data, category) {
-    if (!this.savedPaths.has(path)) {
+  async _saveFile(path, data, category, dedup = false) {
+    if (dedup) {
+      if (this.savedPaths.has(path)) return false;
       this.savedPaths.add(path);
     }
     await this.onSave({ path, data, zoom: this.zoom, category });
+    return true;
   }
 
   async run() {
@@ -1097,6 +1114,7 @@ export class NroPuller {
           if (this.options.imgSources && this.part === 0 && !this.doneImgSources) {
             await this._pullImgSources();
             this.doneImgSources = true;
+            this.savedPaths.clear();
           }
           if (this.options.imgByName && this.part === 0 && !this.doneStages.has('ImgByName')) {
             await this._pullImgByName();
@@ -1232,7 +1250,9 @@ export class NroPuller {
     this.session.send(-74, new NroWriter().byte(2).short(0).data());
 
     let count = 0;
+    let newlySaved = 0;
     let lastActivity = Date.now();
+    let receivedEnd = false;
     while (true) {
       this._checkCancelled();
       if (this.session.closed && !this.session.hasQueued()) {
@@ -1240,7 +1260,8 @@ export class NroPuller {
       }
       const msg = await this.session.take(300);
       if (!msg) {
-        if (Date.now() - lastActivity > this.options.idleTimeout) break;
+        const lastActive = Math.max(lastActivity, this.session.lastByteAt);
+        if (Date.now() - lastActive > this.options.idleTimeout) break;
         continue;
       }
       lastActivity = Date.now();
@@ -1250,14 +1271,24 @@ export class NroPuller {
       if (sub === 2) {
         const name = r.utf();
         const data = r.bytes(r.int());
-        await this._saveFile(StorePaths.imgSource(this.zoom, name), data, 'ImgSources');
-        this.stats.saved++;
+        const relPath = StorePaths.imgSource(this.zoom, name);
+        if (await this._saveFile(relPath, data, 'ImgSources', true)) {
+          this.stats.saved++;
+          newlySaved++;
+        }
         count++;
         this.info.text = `ImgSources: ${count} file`;
         if (count % 8 === 0) this._report();
       } else if (sub === 3) {
+        receivedEnd = true;
         break;
       }
+    }
+    if (!receivedEnd && (count === 0 || newlySaved > 0 || !this._imgSourcesSawNoEndOnce)) {
+      this._imgSourcesSawNoEndOnce = count > 0;
+      throw new ConnectionLostError(
+        `ImgSources chưa nhận được gói kết thúc (mới nhận ${count} file)`
+      );
     }
     this._report();
     this.onLog(`ImgSources: ${count} file`);
@@ -1268,11 +1299,38 @@ export class NroPuller {
     if (names.length === 0) return;
     this.onLog(`ImgByName: thử ${names.length} tên...`);
 
+    const sentinelName = '__nro_missing_sentinel__';
+    let sentinel = null;
+    const probePayloads = [
+      new NroWriter().utf(sentinelName).data(),
+      ...imgByNameSamples(this.options.names, names),
+    ];
+
     const probeMsg = await this._probe(
       66,
-      imgByNameSamples(this.options.names, names),
+      probePayloads,
       66,
-      this.options.byAccount ? 6000 : this.isWsTarget ? 3500 : 2500
+      this.options.byAccount ? 6000 : this.isWsTarget ? 4500 : 2500,
+      (msg) => {
+        try {
+          const r = msg.reader();
+          const name = r.utf();
+          const frame = r.byte();
+          const data = r.bytes(r.int());
+          if (name === sentinelName) {
+            if (data.length <= 256) {
+              sentinel = { frame, data };
+            }
+            return true;
+          }
+          if (sentinel && frame === sentinel.frame && bytesEqual(data, sentinel.data)) {
+            return true;
+          }
+        } catch {
+          return true;
+        }
+        return false;
+      }
     );
     if (!probeMsg) {
       this.onLog('ImgByName: server không trả tên nào trong danh sách dò');
@@ -1281,43 +1339,105 @@ export class NroPuller {
       return;
     }
 
+    if (sentinel) {
+      this.onLog(`ImgByName: phát hiện server trả ảnh placeholder (${sentinel.data.length}B), tự lọc bỏ`);
+    }
+
     const index = new Map();
-    const ids = [];
+    const allIds = [];
+    const spriteIds = [];
+    const skillIds = [];
     for (let i = 0; i < names.length; i++) {
       index.set(names[i], i);
-      ids.push(i);
+      allIds.push(i);
+      if (names[i].startsWith('Skills_')) {
+        skillIds.push(i);
+      } else {
+        spriteIds.push(i);
+      }
+    }
+
+    const extractReplyId = (msg) => {
+      try {
+        const key = msg.reader().utf();
+        return index.has(key) ? index.get(key) : -1;
+      } catch {
+        return -1;
+      }
+    };
+    const saveReply = async (_id, msg) => {
+      const r = msg.reader();
+      const name = r.utf();
+      const frame = r.byte();
+      const data = r.bytes(r.int());
+      if (sentinel && frame === sentinel.frame && bytesEqual(data, sentinel.data)) {
+        return 'missing';
+      }
+      await this._saveFile(StorePaths.imgByName(this.zoom, name, frame), data, 'ImgByName');
+      return 'saved';
+    };
+    const canaryPayload = sentinel ? new NroWriter().utf(sentinelName).data() : null;
+
+    if (this.isWsTarget && skillIds.length >= 200 && spriteIds.length > 0) {
+      await this._sendPipelined({
+        ids: spriteIds,
+        command: 66,
+        buildPayload: (id) => new NroWriter().utf(names[id]).data(),
+        replyCmd: 66,
+        extractReplyId,
+        saveReply,
+        windowSize: Math.min(Math.max(this.options.window, 24), 32),
+        timeoutMs: Math.min(Math.max(this.options.timeout, 4000), 4500),
+        idleTimeoutMs: Math.min(Math.max(this.options.timeout, 4000), 4500),
+        hardTimeoutMs: Math.max(this.options.timeout * 3, 30000),
+        sendDelayMs: Math.min(this.options.sendDelay, 5),
+        retryAdjacentDrops: true,
+        label: 'ImgByName',
+        initialCanaryPayload: canaryPayload,
+      });
+      await this._sendPipelined({
+        ids: skillIds,
+        command: 66,
+        buildPayload: (id) => new NroWriter().utf(names[id]).data(),
+        replyCmd: 66,
+        extractReplyId,
+        saveReply,
+        windowSize: Math.max(this.options.window, 112),
+        timeoutMs: Math.min(this.options.timeout, 2200),
+        idleTimeoutMs: Math.min(this.options.timeout, 2200),
+        hardTimeoutMs: Math.max(this.options.timeout * 3, 25000),
+        sendDelayMs: Math.min(this.options.sendDelay, 3),
+        label: 'ImgByName-Skills',
+        initialCanaryPayload: canaryPayload,
+      });
+      return;
     }
 
     const winSize = this.isWsTarget
-      ? Math.max(this.options.window, 120)
+      ? Math.min(Math.max(this.options.window, 24), 36)
       : Math.max(this.options.window, 96);
-    const timeoutMs = this.isWsTarget
-      ? Math.max(Math.min(this.options.timeout, 4500), 3500)
-      : Math.min(this.options.timeout, 2500);
+    const idleTimeoutMs = this.isWsTarget
+      ? Math.min(Math.max(this.options.timeout, 3500), 4500)
+      : Math.min(this.options.timeout, 2000);
+    const hardTimeoutMs = this.isWsTarget
+      ? Math.max(this.options.timeout * 3, 25000)
+      : Math.max(this.options.timeout, 6000);
+    const sendDelayMs = this.isWsTarget ? Math.min(this.options.sendDelay, 5) : this.options.sendDelay;
 
     await this._sendPipelined({
-      ids,
+      ids: allIds,
       command: 66,
       buildPayload: (id) => new NroWriter().utf(names[id]).data(),
       replyCmd: 66,
-      extractReplyId: (msg) => {
-        try {
-          const key = msg.reader().utf();
-          return index.has(key) ? index.get(key) : -1;
-        } catch {
-          return -1;
-        }
-      },
-      saveReply: async (_id, msg) => {
-        const r = msg.reader();
-        const name = r.utf();
-        const frame = r.byte();
-        const data = r.bytes(r.int());
-        await this._saveFile(StorePaths.imgByName(this.zoom, name, frame), data, 'ImgByName');
-      },
+      extractReplyId,
+      saveReply,
       windowSize: winSize,
-      timeoutMs,
+      timeoutMs: idleTimeoutMs,
+      idleTimeoutMs,
+      hardTimeoutMs,
+      sendDelayMs,
       label: 'ImgByName',
+      initialCanaryPayload: canaryPayload,
     });
   }
 
@@ -1346,6 +1466,10 @@ export class NroPuller {
     } catch {
       // ignore
     }
+    const winSize = this.isWsTarget ? Math.max(this.options.window, 256) : this.options.window;
+    const idleTimeoutMs = this.isWsTarget ? Math.min(this.options.timeout, 2000) : this.options.timeout;
+    const hardTimeoutMs = this.isWsTarget ? Math.max(this.options.timeout, 12000) : this.options.timeout;
+    const sendDelayMs = this.isWsTarget ? Math.min(this.options.sendDelay, 2) : this.options.sendDelay;
     await this._sendPipelined({
       ids,
       command: -67,
@@ -1358,8 +1482,12 @@ export class NroPuller {
         const data = r.bytes(r.int());
         await this._saveFile(StorePaths.icon(this.zoom, id2), data, 'icon');
       },
-      windowSize: this.options.window,
-      timeoutMs: this.options.timeout,
+      windowSize: winSize,
+      timeoutMs: idleTimeoutMs,
+      idleTimeoutMs,
+      hardTimeoutMs,
+      sendDelayMs,
+      retryAdjacentDrops: true,
       label: 'icon',
       initialCanaryPayload: canaryPayload,
     });
@@ -1390,9 +1518,14 @@ export class NroPuller {
     } catch {
       // ignore
     }
-    const winSize = this.isWsTarget ? Math.min(this.options.window, 20) : this.options.window;
-    const timeoutMs = this.isWsTarget ? Math.max(this.options.timeout, 12000) : this.options.timeout;
-    const sendDelayMs = this.isWsTarget ? Math.max(this.options.sendDelay, 35) : this.options.sendDelay;
+    const winSize = this.isWsTarget
+      ? Math.min(Math.max(this.options.window, 24), 28)
+      : this.options.window;
+    const idleTimeoutMs = this.isWsTarget ? Math.min(this.options.timeout, 3000) : this.options.timeout;
+    const hardTimeoutMs = this.isWsTarget
+      ? Math.max(this.options.timeout * 3, 25000)
+      : this.options.timeout;
+    const sendDelayMs = this.isWsTarget ? Math.max(this.options.sendDelay, 25) : this.options.sendDelay;
     await this._sendPipelined({
       ids,
       command: -32,
@@ -1406,8 +1539,11 @@ export class NroPuller {
         await this._saveFile(StorePaths.bgItem(this.zoom, id2), data, 'bgItem');
       },
       windowSize: winSize,
-      timeoutMs,
+      timeoutMs: idleTimeoutMs,
+      idleTimeoutMs,
+      hardTimeoutMs,
       sendDelayMs,
+      retryAdjacentDrops: true,
       label: 'bgItem',
       initialCanaryPayload: canaryPayload,
     });
@@ -1438,6 +1574,8 @@ export class NroPuller {
     } catch {
       // ignore
     }
+    const idleTimeoutMs = this.isWsTarget ? Math.min(this.options.timeout, 4500) : this.options.timeout;
+    const hardTimeoutMs = this.isWsTarget ? Math.max(this.options.timeout * 2, 16000) : this.options.timeout;
     await this._sendPipelined({
       ids,
       command: -66,
@@ -1455,7 +1593,10 @@ export class NroPuller {
         await this._saveFile(StorePaths.effect(this.zoom, id2), data, 'effect');
       },
       windowSize: this.options.window,
-      timeoutMs: this.options.timeout,
+      timeoutMs: idleTimeoutMs,
+      idleTimeoutMs,
+      hardTimeoutMs,
+      retryAdjacentDrops: true,
       label: 'effect',
       initialCanaryPayload: canaryPayload,
     });
@@ -1574,9 +1715,12 @@ export class NroPuller {
       // ignore
     }
 
-    const winSize = this.isWsTarget ? Math.min(this.options.window, 24) : this.options.window;
-    const timeoutMs = this.isWsTarget ? Math.max(this.options.timeout, 9000) : this.options.timeout;
-    const sendDelayMs = this.isWsTarget ? Math.max(this.options.sendDelay, 30) : this.options.sendDelay;
+    const winSize = this.isWsTarget ? Math.min(this.options.window, 20) : this.options.window;
+    const idleTimeoutMs = this.isWsTarget ? Math.min(this.options.timeout, 3000) : this.options.timeout;
+    const hardTimeoutMs = this.isWsTarget
+      ? Math.max(this.options.timeout * 3, 25000)
+      : this.options.timeout;
+    const sendDelayMs = this.isWsTarget ? Math.max(this.options.sendDelay, 22) : this.options.sendDelay;
 
     await this._sendPipelined({
       ids: effectiveIds,
@@ -1597,14 +1741,17 @@ export class NroPuller {
         }
       },
       windowSize: winSize,
-      timeoutMs,
+      timeoutMs: idleTimeoutMs,
+      idleTimeoutMs,
+      hardTimeoutMs,
       sendDelayMs,
+      retryAdjacentDrops: true,
       label: 'monster',
       initialCanaryPayload: canaryPayload,
     });
   }
 
-  async _probe(command, payloads, replyCmd, timeoutMs) {
+  async _probe(command, payloads, replyCmd, timeoutMs, shouldIgnoreMsg = null) {
     for (const payload of payloads) {
       this.session.send(command, payload);
     }
@@ -1616,6 +1763,9 @@ export class NroPuller {
       }
       const msg = await this.session.take(100);
       if (msg && msg.command === replyCmd) {
+        if (shouldIgnoreMsg && shouldIgnoreMsg(msg)) {
+          continue;
+        }
         return msg;
       }
     }
@@ -1653,7 +1803,10 @@ export class NroPuller {
     saveReply,
     windowSize,
     timeoutMs,
+    idleTimeoutMs = timeoutMs,
+    hardTimeoutMs = Math.max(timeoutMs * 3, 25000),
     sendDelayMs = this.options.sendDelay,
+    retryAdjacentDrops = false,
     label,
     initialCanaryPayload = null,
   }) {
@@ -1670,11 +1823,19 @@ export class NroPuller {
     let completed = 0;
     let lastReport = -1;
     let lastSendAt = 0;
+    let lastProgressAt = Date.now();
     let opsSinceYield = 0;
     let recentMissed = [];
     let rateLimitRetries = 0;
+    let adjacentRetried = false;
     let canaryPayload = initialCanaryPayload;
+    let canarySize = Infinity;
+    const savedIds = new Set();
+    const missedInPass = [];
     const inFlight = new Map(); // id -> sentTimestamp
+
+    let activeWindow = windowSize;
+    let activeSendDelay = sendDelayMs;
 
     const handleIncoming = async (msg) => {
       if (!msg || msg.command !== replyCmd) return;
@@ -1685,20 +1846,30 @@ export class NroPuller {
         replyId = -1;
       }
       if (replyId >= 0) {
-        if (!canaryPayload) {
-          try {
-            canaryPayload = buildPayload(replyId);
-          } catch {
-            // ignore
-          }
-        }
         const isDuplicate = !inFlight.has(replyId) && doneSet.has(replyId);
         if (!isDuplicate) {
           try {
-            await saveReply(replyId, msg);
-            saved++;
-            this.stats.saved++;
-            recentMissed = [];
+            const outcome = await saveReply(replyId, msg);
+            if (outcome === 'missing') {
+              missing++;
+              this.stats.missing++;
+              lastProgressAt = Date.now();
+            } else {
+              saved++;
+              this.stats.saved++;
+              savedIds.add(replyId);
+              recentMissed = [];
+              rateLimitRetries = 0;
+              lastProgressAt = Date.now();
+              if (!canaryPayload || msg.data.length < canarySize) {
+                try {
+                  canaryPayload = buildPayload(replyId);
+                  canarySize = msg.data.length;
+                } catch {
+                  // ignore
+                }
+              }
+            }
           } catch (err) {
             failed++;
             this.stats.failed++;
@@ -1718,9 +1889,9 @@ export class NroPuller {
         throw new ConnectionLostError('Mất kết nối tới server');
       }
 
-      while (inFlight.size < windowSize && queue.length > 0) {
+      while (inFlight.size < activeWindow && queue.length > 0) {
         const nowSend = Date.now();
-        if (sendDelayMs > 0 && lastSendAt > 0 && nowSend - lastSendAt < sendDelayMs) {
+        if (activeSendDelay > 0 && lastSendAt > 0 && nowSend - lastSendAt < activeSendDelay) {
           break;
         }
         const id = queue.shift();
@@ -1736,8 +1907,8 @@ export class NroPuller {
       let msg = this.session.takeNow();
       if (!msg) {
         let waitMs = 20;
-        if (sendDelayMs > 0 && inFlight.size < windowSize && queue.length > 0 && lastSendAt > 0) {
-          waitMs = Math.min(20, Math.max(1, sendDelayMs - (Date.now() - lastSendAt)));
+        if (activeSendDelay > 0 && inFlight.size < activeWindow && queue.length > 0 && lastSendAt > 0) {
+          waitMs = Math.min(20, Math.max(1, activeSendDelay - (Date.now() - lastSendAt)));
         }
         msg = await this.session.take(waitMs);
       }
@@ -1747,30 +1918,41 @@ export class NroPuller {
       }
 
       const now = Date.now();
+      const lastByteAt = this.session ? this.session.lastByteAt : 0;
+      const activeRecentAt = Math.max(lastProgressAt, lastByteAt);
       for (const [id, sentAt] of inFlight.entries()) {
-        if (now - sentAt >= timeoutMs) {
+        const age = now - sentAt;
+        const silentSinceActive = now - Math.max(sentAt, activeRecentAt);
+        if ((age >= idleTimeoutMs && silentSinceActive >= idleTimeoutMs) || age >= hardTimeoutMs) {
           inFlight.delete(id);
           doneSet.add(id);
           completed++;
           missing++;
           this.stats.missing++;
           recentMissed.push(id);
+          missedInPass.push(id);
         }
       }
 
-      if (recentMissed.length >= 30 && canaryPayload && rateLimitRetries < 6) {
+      const canaryThreshold = Math.max(32, activeWindow);
+      if (recentMissed.length >= canaryThreshold && canaryPayload && rateLimitRetries < 6) {
         const healthy = await this._checkCanary(command, canaryPayload, replyCmd, handleIncoming);
         if (healthy) {
           recentMissed = [];
+          lastProgressAt = Date.now();
         } else {
           rateLimitRetries++;
           const requeue = [...recentMissed, ...Array.from(inFlight.keys())];
+          const requeueSet = new Set(requeue);
           for (const id of recentMissed) {
             if (doneSet.delete(id)) {
               missing = Math.max(0, missing - 1);
               this.stats.missing = Math.max(0, this.stats.missing - 1);
               completed = Math.max(0, completed - 1);
             }
+          }
+          for (let i = missedInPass.length - 1; i >= 0; i--) {
+            if (requeueSet.has(missedInPass[i])) missedInPass.splice(i, 1);
           }
           inFlight.clear();
           recentMissed = [];
@@ -1791,7 +1973,45 @@ export class NroPuller {
             await this._login();
           }
           lastSendAt = 0;
+          lastProgressAt = Date.now();
           continue;
+        }
+      }
+
+      // Single verification pass for suspected isolated packet drops inside dense ID regions
+      if (
+        queue.length === 0 &&
+        inFlight.size === 0 &&
+        !adjacentRetried &&
+        retryAdjacentDrops &&
+        savedIds.size > 0 &&
+        missedInPass.length > 0
+      ) {
+        adjacentRetried = true;
+        const smallMissSet = missedInPass.length <= 24;
+        const suspects = [];
+        for (const id of missedInPass) {
+          const leftSaved = savedIds.has(id - 1) || savedIds.has(id - 2);
+          const rightSaved = savedIds.has(id + 1) || savedIds.has(id + 2);
+          if (smallMissSet ? leftSaved || rightSaved : leftSaved && rightSaved) {
+            suspects.push(id);
+          }
+        }
+        if (suspects.length > 0 && suspects.length <= 250) {
+          this.onLog(`${label}: kiểm tra lại ${suspects.length} ID nghi rớt gói...`);
+          for (const id of suspects) {
+            if (doneSet.delete(id)) {
+              missing = Math.max(0, missing - 1);
+              this.stats.missing = Math.max(0, this.stats.missing - 1);
+              completed = Math.max(0, completed - 1);
+            }
+            queue.push(id);
+          }
+          missedInPass.length = 0;
+          recentMissed = [];
+          activeWindow = Math.min(activeWindow, 32);
+          activeSendDelay = Math.max(activeSendDelay * 2, 10);
+          lastProgressAt = Date.now();
         }
       }
 

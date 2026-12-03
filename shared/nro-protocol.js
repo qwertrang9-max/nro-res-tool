@@ -7,8 +7,181 @@ export const DEFAULT_VERSIONS = [
   'Pc platform xxx|2.4.7',
   'Pc platform xxx|2.5.1',
   'Pc platform xxx|2.6.1',
+  'Pc platform xxx|2.6.7',
   'Pc platform xxx|2.7.9',
 ];
+
+const SERVER_WS_ALIASES = new Map([
+  ['game.nrobang.xyz', 'wss://nrobang.xyz/game-ws'],
+  ['nrobang.xyz', 'wss://nrobang.xyz/game-ws'],
+  ['nrobang.xyz/game-ws', 'wss://nrobang.xyz/game-ws'],
+]);
+
+export function resolveServerTarget(host, port = 14445) {
+  const raw = String(host ?? '').trim();
+  const parsedPort = Number.parseInt(port ?? 14445, 10) || 14445;
+
+  if (/^wss?:\/\//i.test(raw)) {
+    let parsedHost = raw;
+    let wsPort = parsedPort;
+    try {
+      const u = new URL(raw);
+      parsedHost = u.hostname || raw;
+      wsPort = u.port ? Number.parseInt(u.port, 10) : u.protocol === 'wss:' ? 443 : 80;
+    } catch {
+      // keep raw
+    }
+    return {
+      kind: 'ws',
+      url: raw,
+      host: parsedHost,
+      port: wsPort,
+      aliasFrom: null,
+    };
+  }
+
+  let cleanHost = raw;
+  let effectivePort = parsedPort;
+  const hostPortMatch = raw.match(/^([^/:]+):(\d+)$/);
+  if (hostPortMatch) {
+    cleanHost = hostPortMatch[1];
+    effectivePort = Number.parseInt(hostPortMatch[2], 10) || parsedPort;
+  }
+
+  const lower = cleanHost.toLowerCase();
+  const lowerRaw = raw.toLowerCase().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const aliasUrl = SERVER_WS_ALIASES.get(lower) || SERVER_WS_ALIASES.get(lowerRaw);
+  if (aliasUrl) {
+    let targetHost = cleanHost;
+    try {
+      targetHost = new URL(aliasUrl).hostname || cleanHost;
+    } catch {
+      // ignore
+    }
+    return {
+      kind: 'ws',
+      url: aliasUrl,
+      host: targetHost,
+      port: 443,
+      aliasFrom: raw,
+    };
+  }
+
+  return {
+    kind: 'tcp',
+    url: null,
+    host: cleanHost,
+    port: effectivePort,
+    aliasFrom: null,
+  };
+}
+
+export function createWebSocketTransport(wsUrl, timeoutMs = 15000, WebSocketImpl = globalThis.WebSocket) {
+  if (typeof WebSocketImpl !== 'function') {
+    return Promise.reject(
+      new PullAbortedError('Môi trường hiện tại không hỗ trợ WebSocket.')
+    );
+  }
+  return new Promise((resolve, reject) => {
+    let ws;
+    try {
+      ws = new WebSocketImpl(wsUrl);
+    } catch (err) {
+      reject(new PullAbortedError(`URL WebSocket không hợp lệ (${wsUrl}): ${err.message}`));
+      return;
+    }
+    ws.binaryType = 'arraybuffer';
+
+    let settled = false;
+    const dataHandlers = [];
+    const closeHandlers = [];
+    const errorHandlers = [];
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        const err = new ConnectionLostError(`Kết nối WebSocket ${wsUrl} quá thời gian (${timeoutMs}ms)`);
+        err.code = 'ETIMEDOUT';
+        reject(err);
+      }
+    }, timeoutMs);
+
+    ws.addEventListener('open', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        write(uint8) {
+          if (ws.readyState === 1) {
+            ws.send(uint8);
+          }
+        },
+        close() {
+          try {
+            if (ws.readyState === 0 || ws.readyState === 1) {
+              ws.close();
+            }
+          } catch {
+            // ignore
+          }
+        },
+        onData(cb) {
+          dataHandlers.push(cb);
+        },
+        onClose(cb) {
+          closeHandlers.push(cb);
+        },
+        onError(cb) {
+          errorHandlers.push(cb);
+        },
+      });
+    });
+
+    ws.addEventListener('message', async (ev) => {
+      try {
+        let bytes = null;
+        if (ev.data instanceof ArrayBuffer) {
+          bytes = new Uint8Array(ev.data);
+        } else if (ArrayBuffer.isView(ev.data)) {
+          bytes = new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength);
+        } else if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
+          bytes = new Uint8Array(await ev.data.arrayBuffer());
+        }
+        if (bytes) {
+          for (const cb of dataHandlers) cb(bytes);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    });
+
+    ws.addEventListener('close', () => {
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        reject(new ConnectionLostError(`Server đóng WebSocket trước khi kết nối (${wsUrl})`));
+        return;
+      }
+      for (const cb of closeHandlers) cb();
+    });
+
+    ws.addEventListener('error', () => {
+      const err = new ConnectionLostError(`Lỗi kết nối WebSocket (${wsUrl})`);
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      } else {
+        for (const cb of errorHandlers) cb(err);
+      }
+    });
+  });
+}
 
 export const BIG_COMMANDS = new Set([-32, -66, 11, -67, -74, -87, 66, 12]);
 export const MAX_PACKET_SIZE = 67108864; // 64 MiB
@@ -657,6 +830,9 @@ export function generateImgByNameList(customNames = [], namesAll = true) {
     if (trimmed.length > 0) set.add(trimmed);
   }
   if (namesAll) {
+    for (const extra of ['aura_off', 'aura_off_2', 'aura_on', 'aura_on_2']) {
+      set.add(extra);
+    }
     for (let i = 0; i <= 80; i++) {
       set.add(`mount_${i}`);
       for (let j = 0; j <= 2; j++) {
@@ -758,9 +934,24 @@ function readMessageText(msg) {
 }
 
 export function normalizeOptions(input = {}) {
+  const host = String(input.host ?? '127.0.0.1').trim();
+  const port = Number.parseInt(input.port ?? 14445, 10) || 14445;
+  const target = resolveServerTarget(host, port);
+  const rawSendDelay = input.sendDelay ?? input.sendDelayMs;
+  const sendDelay =
+    rawSendDelay !== undefined && rawSendDelay !== '' && rawSendDelay !== null
+      ? Math.max(0, Number.parseInt(rawSendDelay, 10) || 0)
+      : target.kind === 'ws'
+        ? 22
+        : 0;
+  const sequentialZooms =
+    input.sequentialZooms !== undefined && input.sequentialZooms !== ''
+      ? Boolean(input.sequentialZooms)
+      : target.kind === 'ws';
+
   return {
-    host: String(input.host ?? '127.0.0.1').trim(),
-    port: Number.parseInt(input.port ?? 14445, 10) || 14445,
+    host,
+    port,
     byAccount: Boolean(input.byAccount),
     user: String(input.user ?? '').trim(),
     pass: String(input.pass ?? ''),
@@ -787,6 +978,8 @@ export function normalizeOptions(input = {}) {
     sessions: Math.max(1, Number.parseInt(input.sessions ?? 1, 10) || 1),
     window: Math.max(1, Number.parseInt(input.window ?? 48, 10) || 48),
     timeout: Math.max(500, Number.parseInt(input.timeout ?? 6000, 10) || 6000),
+    sendDelay,
+    sequentialZooms,
     connectTimeout: Math.max(1000, Number.parseInt(input.connectTimeout ?? 15000, 10) || 15000),
     idleTimeout: Math.max(1000, Number.parseInt(input.idleTimeout ?? 30000, 10) || 30000),
     reconnect: input.reconnect !== false,
@@ -824,6 +1017,8 @@ export class NroPuller {
 
     this.version = options.version;
     this.versionInt = versionNumber(this.version);
+    this.target = resolveServerTarget(options.host, options.port);
+    this.isWsTarget = this.target.kind === 'ws';
     this.session = null;
     this.stats = { saved: 0, missing: 0, failed: 0 };
     this.info = { zoom, text: 'Chờ', saved: 0, missing: 0, failed: 0 };
@@ -833,6 +1028,7 @@ export class NroPuller {
     this.doneStages = new Set();
     this.doneIdsByLabel = new Map();
     this.savedPaths = new Set();
+    this._stageCanary = null;
   }
 
   _checkCancelled() {
@@ -943,9 +1139,11 @@ export class NroPuller {
           );
           await this._sleep(this.options.reconnectWait * 1000);
         } finally {
-          if (session) {
-            session.close();
+          if (this.session) {
+            this.session.close();
             this.session = null;
+          } else if (session) {
+            session.close();
           }
         }
       }
@@ -988,7 +1186,12 @@ export class NroPuller {
         continue;
       }
       if (msg.command === -26 || msg.command === -101) {
-        throw new PullAbortedError(`Đăng nhập thất bại: ${readMessageText(msg)}`);
+        const text = readMessageText(msg);
+        if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
+          const shortVer = this.version.slice(this.version.indexOf('|') + 1);
+          throw new ConnectionLostError(`Server yêu cầu version mới hơn, thử ${shortVer}`);
+        }
+        throw new PullAbortedError(`Đăng nhập thất bại: ${text}`);
       }
       if (msg.command === 122) {
         throw new PullAbortedError('Tài khoản đang có phiên đăng nhập khác');
@@ -1009,7 +1212,12 @@ export class NroPuller {
       }
       const msg = await this.session.take(100);
       if (msg && (msg.command === -26 || msg.command === -101)) {
-        throw new PullAbortedError(`Đăng nhập thất bại: ${readMessageText(msg)}`);
+        const text = readMessageText(msg);
+        if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
+          const shortVer = this.version.slice(this.version.indexOf('|') + 1);
+          throw new ConnectionLostError(`Server yêu cầu version mới hơn, thử ${shortVer}`);
+        }
+        throw new PullAbortedError(`Đăng nhập thất bại: ${text}`);
       }
     }
 
@@ -1060,13 +1268,13 @@ export class NroPuller {
     if (names.length === 0) return;
     this.onLog(`ImgByName: thử ${names.length} tên...`);
 
-    const probeOk = await this._probe(
+    const probeMsg = await this._probe(
       66,
       imgByNameSamples(this.options.names, names),
       66,
-      this.options.byAccount ? 6000 : 2500
+      this.options.byAccount ? 6000 : this.isWsTarget ? 3500 : 2500
     );
-    if (!probeOk) {
+    if (!probeMsg) {
       this.onLog('ImgByName: server không trả tên nào trong danh sách dò');
       this.stats.missing += names.length;
       this._report();
@@ -1079,6 +1287,13 @@ export class NroPuller {
       index.set(names[i], i);
       ids.push(i);
     }
+
+    const winSize = this.isWsTarget
+      ? Math.max(this.options.window, 120)
+      : Math.max(this.options.window, 96);
+    const timeoutMs = this.isWsTarget
+      ? Math.max(Math.min(this.options.timeout, 4500), 3500)
+      : Math.min(this.options.timeout, 2500);
 
     await this._sendPipelined({
       ids,
@@ -1100,8 +1315,8 @@ export class NroPuller {
         const data = r.bytes(r.int());
         await this._saveFile(StorePaths.imgByName(this.zoom, name, frame), data, 'ImgByName');
       },
-      windowSize: Math.max(this.options.window, 96),
-      timeoutMs: Math.min(this.options.timeout, 2500),
+      windowSize: winSize,
+      timeoutMs,
       label: 'ImgByName',
     });
   }
@@ -1112,17 +1327,24 @@ export class NroPuller {
     const ids = sliceIds(makeRange(this.options.iconFrom, this.options.iconTo), this.part, this.parts);
     if (ids.length === 0) return;
     this.onLog(`icon: ${ids.length} ID`);
-    const ok = await this._probe(
+    const probeMsg = await this._probe(
       -67,
       samplePayloads(ids, (id) => new NroWriter().int(id).data()),
       -67,
-      this.options.byAccount ? 6000 : 2500
+      this.options.byAccount ? 6000 : this.isWsTarget ? 3500 : 2500
     );
-    if (!ok) {
+    if (!probeMsg) {
       this.onLog('icon: server không trả dữ liệu (cần chế độ Account?)');
       this.stats.missing += ids.length;
       this._report();
       return;
+    }
+    let canaryPayload = null;
+    try {
+      const pid = probeMsg.reader().int();
+      if (pid >= 0) canaryPayload = new NroWriter().int(pid).data();
+    } catch {
+      // ignore
     }
     await this._sendPipelined({
       ids,
@@ -1139,6 +1361,7 @@ export class NroPuller {
       windowSize: this.options.window,
       timeoutMs: this.options.timeout,
       label: 'icon',
+      initialCanaryPayload: canaryPayload,
     });
   }
 
@@ -1148,18 +1371,28 @@ export class NroPuller {
     const ids = sliceIds(makeRange(this.options.bgItemFrom, this.options.bgItemTo), this.part, this.parts);
     if (ids.length === 0) return;
     this.onLog(`bgItem: ${ids.length} ID`);
-    const ok = await this._probe(
+    const probeMsg = await this._probe(
       -32,
       samplePayloads(ids, (id) => new NroWriter().short(id).data()),
       -32,
-      this.options.byAccount ? 6000 : 2500
+      this.options.byAccount ? 6000 : this.isWsTarget ? 4500 : 2500
     );
-    if (!ok) {
+    if (!probeMsg) {
       this.onLog('bgItem: server không trả dữ liệu (cần chế độ Account?)');
       this.stats.missing += ids.length;
       this._report();
       return;
     }
+    let canaryPayload = null;
+    try {
+      const pid = probeMsg.reader().ushort();
+      if (pid >= 0) canaryPayload = new NroWriter().short(pid).data();
+    } catch {
+      // ignore
+    }
+    const winSize = this.isWsTarget ? Math.min(this.options.window, 20) : this.options.window;
+    const timeoutMs = this.isWsTarget ? Math.max(this.options.timeout, 12000) : this.options.timeout;
+    const sendDelayMs = this.isWsTarget ? Math.max(this.options.sendDelay, 35) : this.options.sendDelay;
     await this._sendPipelined({
       ids,
       command: -32,
@@ -1172,9 +1405,11 @@ export class NroPuller {
         const data = r.bytes(r.int());
         await this._saveFile(StorePaths.bgItem(this.zoom, id2), data, 'bgItem');
       },
-      windowSize: this.options.window,
-      timeoutMs: this.options.timeout,
+      windowSize: winSize,
+      timeoutMs,
+      sendDelayMs,
       label: 'bgItem',
+      initialCanaryPayload: canaryPayload,
     });
   }
 
@@ -1184,17 +1419,24 @@ export class NroPuller {
     const ids = sliceIds(makeRange(this.options.effectFrom, this.options.effectTo), this.part, this.parts);
     if (ids.length === 0) return;
     this.onLog(`effect: ${ids.length} ID`);
-    const ok = await this._probe(
+    const probeMsg = await this._probe(
       -66,
       samplePayloads(ids, (id) => new NroWriter().short(id).data()),
       -66,
-      this.options.byAccount ? 6000 : 2500
+      this.options.byAccount ? 6000 : this.isWsTarget ? 3500 : 2500
     );
-    if (!ok) {
+    if (!probeMsg) {
       this.onLog('effect: server không trả dữ liệu (cần chế độ Account?)');
       this.stats.missing += ids.length;
       this._report();
       return;
+    }
+    let canaryPayload = null;
+    try {
+      const pid = probeMsg.reader().ushort();
+      if (pid >= 0) canaryPayload = new NroWriter().short(pid).data();
+    } catch {
+      // ignore
     }
     await this._sendPipelined({
       ids,
@@ -1206,7 +1448,7 @@ export class NroPuller {
         const r = msg.reader();
         const id2 = r.ushort();
         r.bytes(r.int()); // skip effect metadata bytes
-        if (this.versionInt >= 218) {
+        if (this.versionInt >= 218 && r.left >= 5) {
           r.byte();
         }
         const data = r.bytes(r.int());
@@ -1215,7 +1457,30 @@ export class NroPuller {
       windowSize: this.options.window,
       timeoutMs: this.options.timeout,
       label: 'effect',
+      initialCanaryPayload: canaryPayload,
     });
+  }
+
+  _parseMobReply(msg, useShort) {
+    const r = msg.reader();
+    const id2 = useShort ? r.ushort() : r.byte();
+    const type = r.byte();
+    const dataLen = r.int();
+    if (dataLen < 0 || dataLen > r.left) {
+      throw new Error(`Dữ liệu mob không hợp lệ (${dataLen})`);
+    }
+    const dataBytes = r.bytes(dataLen);
+    const imgLen = r.int();
+    if (imgLen < 0 || imgLen > r.left) {
+      throw new Error(`Ảnh mob không hợp lệ (${imgLen})`);
+    }
+    const imgBytes = r.bytes(imgLen);
+    let frameBytes = null;
+    if (r.left > 0 && r.byte() === 1) {
+      const rest = r.rest();
+      if (rest.length > 0) frameBytes = rest;
+    }
+    return { id2, type, dataBytes, imgBytes, frameBytes };
   }
 
   async _pullMobs() {
@@ -1224,45 +1489,105 @@ export class NroPuller {
     const ids = sliceIds(makeRange(this.options.mobFrom, this.options.mobTo), this.part, this.parts);
     if (ids.length === 0) return;
     this.onLog(`Monster: ${ids.length} ID`);
-    const buildReq = (id) => {
-      const w = new NroWriter();
-      if (this.versionInt >= 244) w.short(id);
-      else w.byte(id);
-      return w.data();
-    };
-    const extractId = (msg) => {
-      const r = msg.reader();
-      return this.versionInt >= 244 ? r.ushort() : r.byte();
-    };
-    const ok = await this._probe(
+
+    let mobUseShort = this.versionInt >= 244;
+    const probeId = ids.find((x) => x > 0) ?? ids[0];
+    const probeTimeout = this.options.byAccount ? 10000 : this.isWsTarget ? 4500 : 2500;
+    const encodeMobId = (id, useShort) =>
+      useShort ? new NroWriter().short(id).data() : new NroWriter().byte(id).data();
+
+    let probeMsg = await this._probe(
       11,
-      samplePayloads(ids, buildReq),
+      [encodeMobId(probeId, mobUseShort)],
       11,
-      this.options.byAccount ? 10000 : 2500
+      Math.min(probeTimeout, 2000)
     );
-    if (!ok) {
+    if (!probeMsg && ids.length > 1) {
+      probeMsg = await this._probe(
+        11,
+        samplePayloads(ids, (id) => encodeMobId(id, mobUseShort)),
+        11,
+        probeTimeout
+      );
+    }
+    if (!probeMsg && mobUseShort) {
+      const byteSamples = samplePayloads(
+        ids.filter((id) => id <= 255),
+        (id) => encodeMobId(id, false)
+      );
+      if (byteSamples.length > 0) {
+        probeMsg = await this._probe(11, byteSamples, 11, probeTimeout);
+        if (probeMsg) {
+          mobUseShort = false;
+          this.onLog(`Monster: phát hiện server dùng ID 1-byte (version ${this.versionInt})`);
+        }
+      }
+    }
+
+    if (!probeMsg) {
       this.onLog('Monster: server không trả dữ liệu (cần chế độ Account)');
       this.stats.missing += ids.length;
       this._report();
       return;
     }
+
+    if (mobUseShort) {
+      let shortOk = false;
+      try {
+        const parsed2 = this._parseMobReply(probeMsg, true);
+        if (probeId === 0 || parsed2.id2 === probeId || (ids.includes(parsed2.id2) && parsed2.id2 !== 0)) {
+          shortOk = true;
+        }
+      } catch {
+        shortOk = false;
+      }
+      if (!shortOk) {
+        let byteOk = false;
+        try {
+          this._parseMobReply(probeMsg, false);
+          byteOk = true;
+        } catch {
+          byteOk = false;
+        }
+        if (byteOk) {
+          mobUseShort = false;
+          this.onLog(
+            `Monster: server trả gói ID 1-byte dù client version ${this.versionInt}, tự chuyển sang ID 1-byte`
+          );
+          await this._sleep(150);
+          while (this.session && this.session.takeNow()) {}
+        }
+      }
+    }
+
+    const effectiveIds = mobUseShort ? ids : ids.filter((id) => id >= 0 && id <= 255);
+    if (effectiveIds.length === 0) return;
+
+    const buildReq = (id) => encodeMobId(id, mobUseShort);
+    const extractId = (msg) => this._parseMobReply(msg, mobUseShort).id2;
+
+    let canaryPayload = null;
+    try {
+      const pid = extractId(probeMsg);
+      if (pid >= 0) canaryPayload = buildReq(pid);
+    } catch {
+      // ignore
+    }
+
+    const winSize = this.isWsTarget ? Math.min(this.options.window, 24) : this.options.window;
+    const timeoutMs = this.isWsTarget ? Math.max(this.options.timeout, 9000) : this.options.timeout;
+    const sendDelayMs = this.isWsTarget ? Math.max(this.options.sendDelay, 30) : this.options.sendDelay;
+
     await this._sendPipelined({
-      ids,
+      ids: effectiveIds,
       command: 11,
       buildPayload: buildReq,
       replyCmd: 11,
       extractReplyId: extractId,
       saveReply: async (_id, msg) => {
-        const r = msg.reader();
-        const id2 = this.versionInt >= 244 ? r.ushort() : r.byte();
-        const type = r.byte();
-        const dataBytes = r.bytes(r.int());
-        const imgBytes = r.bytes(r.int());
-        if (r.byte() === 1) {
-          const frameBytes = r.rest();
-          if (frameBytes.length > 0) {
-            await this._saveFile(StorePaths.mobFrame(id2), frameBytes, 'Monster');
-          }
+        const { id2, type, dataBytes, imgBytes, frameBytes } = this._parseMobReply(msg, mobUseShort);
+        if (frameBytes && frameBytes.length > 0) {
+          await this._saveFile(StorePaths.mobFrame(id2), frameBytes, 'Monster');
         }
         if (dataBytes.length > 0) {
           await this._saveFile(StorePaths.mobData(this.zoom, id2, type), dataBytes, 'Monster');
@@ -1271,9 +1596,11 @@ export class NroPuller {
           await this._saveFile(StorePaths.mobImage(this.zoom, id2, type), imgBytes, 'Monster');
         }
       },
-      windowSize: this.options.window,
-      timeoutMs: this.options.timeout,
+      windowSize: winSize,
+      timeoutMs,
+      sendDelayMs,
       label: 'monster',
+      initialCanaryPayload: canaryPayload,
     });
   }
 
@@ -1289,8 +1616,30 @@ export class NroPuller {
       }
       const msg = await this.session.take(100);
       if (msg && msg.command === replyCmd) {
-        return true;
+        return msg;
       }
+    }
+    return null;
+  }
+
+  async _checkCanary(command, payload, replyCmd, onReply) {
+    if (!payload || !this.session || this.session.closed) return false;
+    try {
+      this.session.send(command, payload);
+      const dl = Date.now() + 2500;
+      while (Date.now() < dl) {
+        this._checkCancelled();
+        if (this.session.closed && !this.session.hasQueued()) return false;
+        const msg = await this.session.take(120);
+        if (!msg) continue;
+        if (msg.command === replyCmd) {
+          if (onReply) await onReply(msg);
+          return true;
+        }
+      }
+    } catch (err) {
+      if (err instanceof PullCancelledError) throw err;
+      return false;
     }
     return false;
   }
@@ -1304,67 +1653,97 @@ export class NroPuller {
     saveReply,
     windowSize,
     timeoutMs,
+    sendDelayMs = this.options.sendDelay,
     label,
+    initialCanaryPayload = null,
   }) {
     let doneSet = this.doneIdsByLabel.get(label);
     if (!doneSet) {
       doneSet = new Set();
       this.doneIdsByLabel.set(label, doneSet);
     }
-    const pendingIds = doneSet.size > 0 ? ids.filter((id) => !doneSet.has(id)) : ids;
+    const queue = doneSet.size > 0 ? ids.filter((id) => !doneSet.has(id)) : [...ids];
 
     let saved = 0;
     let missing = 0;
     let failed = 0;
     let completed = 0;
-    let nextIdx = 0;
     let lastReport = -1;
+    let lastSendAt = 0;
     let opsSinceYield = 0;
+    let recentMissed = [];
+    let rateLimitRetries = 0;
+    let canaryPayload = initialCanaryPayload;
     const inFlight = new Map(); // id -> sentTimestamp
 
-    while (completed < pendingIds.length) {
+    const handleIncoming = async (msg) => {
+      if (!msg || msg.command !== replyCmd) return;
+      let replyId = -1;
+      try {
+        replyId = extractReplyId(msg);
+      } catch {
+        replyId = -1;
+      }
+      if (replyId >= 0) {
+        if (!canaryPayload) {
+          try {
+            canaryPayload = buildPayload(replyId);
+          } catch {
+            // ignore
+          }
+        }
+        const isDuplicate = !inFlight.has(replyId) && doneSet.has(replyId);
+        if (!isDuplicate) {
+          try {
+            await saveReply(replyId, msg);
+            saved++;
+            this.stats.saved++;
+            recentMissed = [];
+          } catch (err) {
+            failed++;
+            this.stats.failed++;
+            this.onLog(`${label}: lỗi ID ${replyId} (${err.message})`);
+          }
+          doneSet.add(replyId);
+          if (inFlight.delete(replyId)) {
+            completed++;
+          }
+        }
+      }
+    };
+
+    while (queue.length > 0 || inFlight.size > 0) {
       this._checkCancelled();
       if (this.session.closed && !this.session.hasQueued()) {
         throw new ConnectionLostError('Mất kết nối tới server');
       }
 
-      while (inFlight.size < windowSize && nextIdx < pendingIds.length) {
-        const id = pendingIds[nextIdx++];
+      while (inFlight.size < windowSize && queue.length > 0) {
+        const nowSend = Date.now();
+        if (sendDelayMs > 0 && lastSendAt > 0 && nowSend - lastSendAt < sendDelayMs) {
+          break;
+        }
+        const id = queue.shift();
+        if (doneSet.has(id)) {
+          continue;
+        }
         this.session.send(command, buildPayload(id));
-        inFlight.set(id, Date.now());
+        lastSendAt = nowSend;
+        inFlight.set(id, nowSend);
       }
 
-      // Drain queued messages quickly, or wait up to 20ms for the next one
+      // Drain queued messages quickly, or wait briefly respecting sendDelay pacing
       let msg = this.session.takeNow();
       if (!msg) {
-        msg = await this.session.take(20);
+        let waitMs = 20;
+        if (sendDelayMs > 0 && inFlight.size < windowSize && queue.length > 0 && lastSendAt > 0) {
+          waitMs = Math.min(20, Math.max(1, sendDelayMs - (Date.now() - lastSendAt)));
+        }
+        msg = await this.session.take(waitMs);
       }
 
-      if (msg && msg.command === replyCmd) {
-        let replyId = -1;
-        try {
-          replyId = extractReplyId(msg);
-        } catch {
-          replyId = -1;
-        }
-        if (replyId >= 0) {
-          const isDuplicate = !inFlight.has(replyId) && doneSet.has(replyId);
-          if (!isDuplicate) {
-            try {
-              await saveReply(replyId, msg);
-              saved++;
-              this.stats.saved++;
-            } catch (err) {
-              failed++;
-              this.stats.failed++;
-              this.onLog(`${label}: lỗi ID ${replyId} (${err.message})`);
-            }
-            doneSet.add(replyId);
-            if (inFlight.delete(replyId)) {
-              completed++;
-            }
-          }
-        }
+      if (msg) {
+        await handleIncoming(msg);
       }
 
       const now = Date.now();
@@ -1375,13 +1754,51 @@ export class NroPuller {
           completed++;
           missing++;
           this.stats.missing++;
+          recentMissed.push(id);
+        }
+      }
+
+      if (recentMissed.length >= 30 && canaryPayload && rateLimitRetries < 6) {
+        const healthy = await this._checkCanary(command, canaryPayload, replyCmd, handleIncoming);
+        if (healthy) {
+          recentMissed = [];
+        } else {
+          rateLimitRetries++;
+          const requeue = [...recentMissed, ...Array.from(inFlight.keys())];
+          for (const id of recentMissed) {
+            if (doneSet.delete(id)) {
+              missing = Math.max(0, missing - 1);
+              this.stats.missing = Math.max(0, this.stats.missing - 1);
+              completed = Math.max(0, completed - 1);
+            }
+          }
+          inFlight.clear();
+          recentMissed = [];
+          for (let i = requeue.length - 1; i >= 0; i--) {
+            queue.unshift(requeue[i]);
+          }
+          const cooldownSec = 25;
+          this.onLog(
+            `${label}: server tạm ngưng phản hồi (rate limit), nghỉ ${cooldownSec}s rồi thử lại ${requeue.length} mục (${rateLimitRetries}/6)...`
+          );
+          if (this.session) {
+            this.session.close();
+            this.session = null;
+          }
+          await this._sleep(cooldownSec * 1000);
+          this.session = await this._open();
+          if (this.options.byAccount) {
+            await this._login();
+          }
+          lastSendAt = 0;
+          continue;
         }
       }
 
       if (now - lastReport > 400) {
         lastReport = now;
-        const totalDone = ids.length - pendingIds.length + completed;
-        this.info.text = `${label}: ${totalDone}/${ids.length}`;
+        const doneCount = Math.max(0, Math.min(ids.length, ids.length - queue.length - inFlight.size));
+        this.info.text = `${label}: ${doneCount}/${ids.length}`;
         this._report();
       }
 

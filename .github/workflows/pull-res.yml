@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       host:
-        description: "IP / Host của server NRO (bắt buộc, VD: sv.example.com)"
+        description: "IP / Host / WebSocket URL của server NRO (VD: sv.example.com hoặc wss://nrobang.xyz/game-ws)"
         required: true
         type: string
       port:
-        description: "Port server (mặc định: 14445)"
+        description: "Port server (TCP: 14445, WebSocket wss: 443)"
         required: false
         default: "14445"
         type: string
@@ -31,7 +31,7 @@ on:
         default: ""
         type: string
       zooms:
-        description: "Các zoom cần kéo (VD: 1,2,3,4 hoặc 2,4)"
+        description: "Các zoom cần kéo (VD: 1,2,3,4 hoặc 1,4)"
         required: false
         default: "1,2,3,4"
         type: string
@@ -41,7 +41,7 @@ on:
         default: "ImgSources,ImgByName,Icon,BgItem,Effect,Mob"
         type: string
       ranges:
-        description: "Dải ID (VD: icon:0-18000,bgItem:0-400,effect:0-1100,mob:0-120)"
+        description: "Dải ID (VD: icon:0-32767,bgItem:0-800,effect:0-1100,mob:0-150)"
         required: false
         default: "icon:0-18000,bgItem:0-400,effect:0-1100,mob:0-120"
         type: string
@@ -51,7 +51,7 @@ on:
         default: "auto"
         type: string
       advanced:
-        description: "Nâng cao: version, sessions, reconnect, window, timeout"
+        description: "Nâng cao: version, sessions, reconnect, window, timeout, senddelay, sequential"
         required: false
         default: "version=Pc platform xxx|2.4.7,sessions=1,reconnect=1,window=48,timeout=6000"
         type: string
@@ -63,7 +63,7 @@ jobs:
   pull-resources:
     name: Kéo Res (${{ inputs.host }}:${{ inputs.port }})
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
 
     steps:
       - name: Kiểm tra mã nguồn tool

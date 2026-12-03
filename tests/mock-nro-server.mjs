@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
 import net from 'node:net';
 import {
   MAX_PACKET_SIZE,
@@ -27,6 +28,7 @@ export function startMockNroServer({
   validUser = 'tester',
   validPass = 'secret123',
   dropAfterFirstIcon = false,
+  mobQuirkBang = false,
 } = {}) {
   let droppedOnce = false;
   const activeSockets = new Set();
@@ -218,20 +220,22 @@ export function startMockNroServer({
 
       if (msg.command === 11) {
         const r = msg.reader();
-        const id = versionInt >= 244 ? r.ushort() : r.byte();
-        if (id === 2) {
-          const mobData = new Uint8Array([10, 20, 30, 40]);
+        const useShort = !mobQuirkBang && versionInt >= 244;
+        const id = useShort ? r.ushort() : r.byte();
+        if (id === 2 || (mobQuirkBang && (id === 0 || id === 1 || id === 94))) {
+          const mobData = new Uint8Array([10, 20, 30, id === 2 ? 40 : id & 0xff]);
           const frameData = new Uint8Array([99, 88, 77]);
           const w = new NroWriter();
-          if (versionInt >= 244) w.short(id);
+          if (useShort) w.short(id);
           else w.byte(id);
           w.byte(0)
             .int(mobData.length)
             .raw(mobData)
             .int(SAMPLE_PNG.length)
-            .raw(SAMPLE_PNG)
-            .byte(1)
-            .raw(frameData);
+            .raw(SAMPLE_PNG);
+          if (!(mobQuirkBang && id === 94)) {
+            w.byte(1).raw(frameData);
+          }
           sendMsg(11, w.data());
         }
       }
@@ -280,6 +284,161 @@ export function startMockNroServer({
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
       resolve({ server, port: addr.port });
+    });
+  });
+}
+
+function writeWsServerFrame(socket, opcode, data) {
+  if (socket.destroyed) return;
+  const buf = Buffer.from(data);
+  const len = buf.length;
+  let head;
+  if (len < 126) {
+    head = Buffer.allocUnsafe(2);
+    head[0] = 0x80 | (opcode & 0x0f);
+    head[1] = len;
+  } else if (len < 65536) {
+    head = Buffer.allocUnsafe(4);
+    head[0] = 0x80 | (opcode & 0x0f);
+    head[1] = 126;
+    head.writeUInt16BE(len, 2);
+  } else {
+    head = Buffer.allocUnsafe(10);
+    head[0] = 0x80 | (opcode & 0x0f);
+    head[1] = 127;
+    head.writeBigUInt64BE(BigInt(len), 2);
+  }
+  socket.write(Buffer.concat([head, buf]));
+}
+
+export async function startMockWsNroServer(opts = {}) {
+  const { server: tcpServer, port: tcpPort } = await startMockNroServer(opts);
+  const sockets = new Set();
+
+  const httpServer = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end('WebSocket upgrade required');
+  });
+
+  httpServer.on('upgrade', (req, wsSocket, head) => {
+    const key = req.headers['sec-websocket-key'];
+    if (!key) {
+      wsSocket.destroy();
+      return;
+    }
+    sockets.add(wsSocket);
+    const accept = crypto
+      .createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    wsSocket.write(
+      [
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Accept: ${accept}`,
+        '\r\n',
+      ].join('\r\n')
+    );
+
+    const tcpSocket = net.connect(tcpPort, '127.0.0.1');
+    tcpSocket.setNoDelay(true);
+    let tcpOpen = false;
+    const pendingToTcp = [];
+
+    tcpSocket.on('connect', () => {
+      tcpOpen = true;
+      for (const chunk of pendingToTcp) tcpSocket.write(chunk);
+      pendingToTcp.length = 0;
+    });
+
+    tcpSocket.on('data', (chunk) => {
+      writeWsServerFrame(wsSocket, 0x2, chunk);
+    });
+
+    tcpSocket.on('close', () => {
+      if (!wsSocket.destroyed) {
+        try {
+          writeWsServerFrame(wsSocket, 0x8, Buffer.alloc(0));
+        } catch {
+          // ignore
+        }
+        wsSocket.destroy();
+      }
+    });
+
+    tcpSocket.on('error', () => {
+      wsSocket.destroy();
+    });
+
+    let wsBuf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+    wsSocket.on('data', (chunk) => {
+      wsBuf = Buffer.concat([wsBuf, chunk]);
+      while (wsBuf.length >= 2) {
+        const opcode = wsBuf[0] & 0x0f;
+        const masked = (wsBuf[1] & 0x80) !== 0;
+        let len = wsBuf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (wsBuf.length < 4) return;
+          len = wsBuf.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (wsBuf.length < 10) return;
+          len = Number(wsBuf.readBigUInt64BE(2));
+          off = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (wsBuf.length < off + maskLen + len) return;
+        const payload = Buffer.from(wsBuf.subarray(off + maskLen, off + maskLen + len));
+        if (masked) {
+          const mask = wsBuf.subarray(off, off + 4);
+          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+        }
+        wsBuf = wsBuf.subarray(off + maskLen + len);
+
+        if (opcode === 0x8) {
+          tcpSocket.destroy();
+          wsSocket.destroy();
+          return;
+        }
+        if (opcode === 0x9) {
+          writeWsServerFrame(wsSocket, 0x0a, payload);
+          continue;
+        }
+        if (opcode === 0x2 || opcode === 0x0) {
+          if (tcpOpen) tcpSocket.write(payload);
+          else pendingToTcp.push(payload);
+        }
+      }
+    });
+
+    wsSocket.on('close', () => {
+      sockets.delete(wsSocket);
+      tcpSocket.destroy();
+    });
+    wsSocket.on('error', () => {
+      sockets.delete(wsSocket);
+      tcpSocket.destroy();
+    });
+  });
+
+  const origClose = httpServer.close.bind(httpServer);
+  httpServer.close = (cb) => {
+    for (const s of sockets) s.destroy();
+    sockets.clear();
+    tcpServer.close();
+    return origClose(cb);
+  };
+
+  return new Promise((resolve) => {
+    httpServer.listen(0, '127.0.0.1', () => {
+      const addr = httpServer.address();
+      resolve({
+        server: httpServer,
+        port: addr.port,
+        wsUrl: `ws://127.0.0.1:${addr.port}/game-ws`,
+      });
     });
   });
 }

@@ -80,7 +80,16 @@
                 id="btnRunnerActions"
               >
                 GitHub Actions (Cloud)
-                <small>Server public · Không cần chạy máy</small>
+                <small>TCP &amp; WSS · Không cần mở máy</small>
+              </button>
+              <button
+                type="button"
+                class="mode-btn"
+                data-runner="ws"
+                id="btnRunnerWs"
+              >
+                WebSocket Trực tiếp
+                <small>SV Băng Giá / wss:// · Chạy ngay</small>
               </button>
               <button
                 type="button"
@@ -89,7 +98,7 @@
                 id="btnRunnerBridge"
               >
                 Local Bridge (WS → TCP)
-                <small>Server 127.0.0.1 / LAN · Xem ảnh live</small>
+                <small>Server 127.0.0.1 / LAN · Xem live</small>
               </button>
             </div>
 
@@ -141,6 +150,13 @@
               </div>
             </div>
 
+            <!-- Panel WebSocket Trực tiếp -->
+            <div id="runnerWsBox" class="runner-box is-hidden">
+              <p class="muted-note" style="margin: 0">
+                Kết nối trực tiếp từ trình duyệt tới server hỗ trợ WebSocket (như <code>wss://nrobang.xyz/game-ws</code> hoặc host <code>game.nrobang.xyz</code>). Không cần GitHub PAT hay Node.js Bridge, xem ảnh trực tiếp và xuất ZIP ngay.
+              </p>
+            </div>
+
             <!-- Panel Bridge -->
             <div id="runnerBridgeBox" class="runner-box is-hidden">
               <div class="field">
@@ -171,11 +187,21 @@
           <section class="panel">
             <div class="panel-head">
               <h2>2. Server &amp; Đăng nhập</h2>
+              <span class="panel-hint">Hỗ trợ TCP thô &amp; WebSocket (<code>wss://...</code>)</span>
+            </div>
+            <div class="form-grid" style="margin-bottom: 10px">
+              <div class="field">
+                <label for="cboServerPreset">Chọn nhanh Server</label>
+                <select id="cboServerPreset">
+                  <option value="custom">Tuỳ chỉnh (Nhập IP / Host / WSS)</option>
+                  <option value="nrobang">SV Băng Giá — wss://nrobang.xyz/game-ws (Session · tự điền dải ID)</option>
+                </select>
+              </div>
             </div>
             <div class="form-grid cols-host">
               <div class="field">
-                <label for="txtHost">IP / Host server</label>
-                <input id="txtHost" type="text" placeholder="127.0.0.1 hoặc sv.domain.com" />
+                <label for="txtHost">IP / Host / WSS URL</label>
+                <input id="txtHost" type="text" placeholder="127.0.0.1, sv.domain.com hoặc wss://nrobang.xyz/game-ws" />
               </div>
               <div class="field">
                 <label for="numPort">Port</label>
@@ -198,6 +224,7 @@
                     <option value="Pc platform xxx|2.4.7">2.4.7</option>
                     <option value="Pc platform xxx|2.5.1">2.5.1</option>
                     <option value="Pc platform xxx|2.6.1">2.6.1</option>
+                    <option value="Pc platform xxx|2.6.7">2.6.7</option>
                     <option value="Pc platform xxx|2.7.9">2.7.9</option>
                     <option value="custom">Tuỳ chỉnh</option>
                   </select>
@@ -290,9 +317,9 @@
               </div>
             </div>
 
-            <div class="form-grid cols-4 adv-row">
+            <div class="form-grid cols-5 adv-row">
               <div class="field">
-                <label for="numSessions">Số session/zoom</label>
+                <label for="numSessions">Session/zoom</label>
                 <input id="numSessions" type="number" min="1" max="16" value="1" />
               </div>
               <div class="field">
@@ -303,8 +330,16 @@
                 <label for="numTimeout">Timeout (ms)</label>
                 <input id="numTimeout" type="number" min="500" max="60000" value="6000" />
               </div>
+              <div class="field">
+                <label for="numSendDelay">Delay gửi (ms)</label>
+                <input id="numSendDelay" type="number" min="0" max="1000" value="0" title="0 = tối đa tốc độ; SV Băng Giá / WSS nên để 22ms" />
+              </div>
               <div class="field field-center">
-                <label class="checkbox-inline">
+                <label class="checkbox-inline" style="margin-top: 0">
+                  <input type="checkbox" id="chkSequentialZooms" />
+                  Kéo từng zoom
+                </label>
+                <label class="checkbox-inline" style="margin-top: 4px">
                   <input type="checkbox" id="chkAutoReconnect" checked />
                   Tự kết nối lại
                 </label>

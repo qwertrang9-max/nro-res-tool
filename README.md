@@ -1,41 +1,50 @@
 # NRO Res Tool (GitHub Actions & Web Studio)
 
-Công cụ kéo tài nguyên (`ImgSources`, `ImgByName`, `Icon`, `BgItem`, `Effect`, `Monster`) từ mọi server Ngọc Rồng Online (NRO) sử dụng cùng giao thức TCP, hỗ trợ **chạy trực tiếp trên GitHub** (qua **GitHub Actions** + **Web UI**) cũng như chạy local và xem/lọc/xuất file ZIP ngay trên trình duyệt.
+Công cụ kéo tài nguyên (`ImgSources`, `ImgByName`, `Icon`, `BgItem`, `Effect`, `Monster`) từ các server Ngọc Rồng Online (NRO) qua **TCP** và **WebSocket (`ws://` / `wss://`)**, hỗ trợ **chạy trực tiếp trên trình duyệt (WebSocket Trực tiếp / GitHub Pages)**, **GitHub Actions**, cũng như chạy local qua Bridge/CLI và xem/lọc/xuất file ZIP ngay trên trình duyệt.
 
 ## Tính năng chính
 
-- **Tương thích giao thức 100% với `NroResTool.exe`**:
+- **Tương thích giao thức NRO & các server biến thể (như SV Băng Giá)**:
   - Bắt tay key XOR (`CMD -27`), mã hoá luồng đọc/ghi, gói tin lớn 3 byte, Modified UTF-8.
-  - Kéo đủ 2 chế độ: **Session** (không cần tài khoản) và **Account** (tự động thử danh sách version `2.4.7` → `2.5.1` → `2.6.1` → `2.7.9`).
-  - Kéo đa luồng (`x1..x4`, nhiều session song song mỗi zoom), tự kết nối lại và **tiếp tục đúng ID còn thiếu** khi rớt mạng.
+  - Hỗ trợ cả **TCP thuần** lẫn **WebSocket (`ws://` / `wss://`)**, tự động ánh xạ `game.nrobang.xyz` → `wss://nrobang.xyz/game-ws`.
+  - Kéo đủ 2 chế độ: **Session** (không cần tài khoản) và **Account** (tự động thử danh sách version `2.4.7` → `2.5.1` → `2.6.1` → `2.6.7` → `2.7.9`).
+  - Tự động nhận diện packet `Monster` 1 byte / 2 byte và xử lý gói `Mob` không kèm byte cờ `frame` cuối.
+  - Hỗ trợ `sendDelay` (mặc định `22ms` cho WebSocket) và kéo tuần tự từng zoom (`sequentialZooms`) để tránh flood/rate-limit qua Cloudflare; tự kết nối lại và **tiếp tục đúng ID còn thiếu** khi rớt mạng.
   - Tự dò `ImgByName` (`mount_`, `aura_`, `set_eff_`, `hat_sau_`, `Skills_`, `banner_`, `log_`) + danh sách tên tuỳ chỉnh.
   - Hỗ trợ `Monster` (`DataMonster_*`, `ImageMonster_*.png`, `frameHT_NEWBOSS_*`).
 - **Chạy trực tiếp trên GitHub Actions**:
   - Chạy trên runner đám mây của GitHub, đóng gói kết quả thành **Artifact ZIP** (`nro-res-<run_number>.zip`) và xuất bảng thống kê trực tiếp trong Job Summary.
 - **Web UI (`index.html`) — Kho Res & Lọc ZIP**:
+  - **WebSocket Trực tiếp**: Kéo thẳng từ trình duyệt (kể cả trên GitHub Pages) tới các server mở WebSocket (`wss://...`, có sẵn Preset **SV Băng Giá**), không cần Bridge hay GitHub PAT.
   - Kích hoạt & theo dõi GitHub Actions ngay từ trình duyệt (với Fine-grained PAT).
-  - Kéo trực tiếp server `127.0.0.1` / LAN qua **WebSocket-to-TCP Bridge** (`bridge/nro-bridge.mjs`) với xem trước sprite trực tiếp.
-  - Kéo thả file `.zip` tải từ GitHub Actions hoặc thư mục `res/` để xem ảnh sắc nét (`pixelated`), xem mã Hex `DataMonster_*`, lọc theo Zoom / Loại / ID hoặc dải ID (`100-500`), và xuất lại file `.zip` đã lọc.
+  - Kéo server TCP hoặc `127.0.0.1` / LAN qua **WebSocket Bridge** (`bridge/nro-bridge.mjs`) với xem trước sprite trực tiếp.
+  - Kéo thả file `.zip` (hỗ trợ cả **ZIP64** >65.535 file) tải từ GitHub Actions hoặc thư mục `res/` để xem ảnh sắc nét (`pixelated`), xem mã Hex `DataMonster_*`, lọc theo Zoom / Loại / ID hoặc dải ID (`100-500`), và xuất lại file `.zip` đã lọc.
 
 ## Cách sử dụng
 
-### 1. Chạy trực tiếp trên GitHub (không cần cài gì trên máy)
+### 1. Kéo trực tiếp từ trình duyệt (WebSocket Trực tiếp — dùng ngay trên GitHub Pages)
+
+1. Mở Web UI (`index.html`), ở mục **Cách chạy** chọn **WebSocket Trực tiếp**.
+2. Nếu kéo **SV Băng Giá**, chọn nhanh ở ô **Chọn nhanh Server** → **SV Băng Giá** (tự điền `wss://nrobang.xyz/game-ws`, dải ID và `sendDelay=22ms`, `Kéo từng zoom`), hoặc nhập trực tiếp `wss://...` / `game.nrobang.xyz`.
+3. Bấm **Bắt đầu kéo**, xem ảnh tải về trực tiếp và bấm **Xuất ZIP kết quả**.
+
+### 2. Chạy trực tiếp trên GitHub Actions (không cần cài gì trên máy)
 
 1. Mở repository trên GitHub → chọn tab **Actions** → chọn workflow **Kéo Res NRO (GitHub Actions)**.
 2. Bấm **Run workflow**, nhập:
-   - `host`: IP hoặc domain server NRO public (VD: `sv.example.com`).
-   - `port`: mặc định `14445`.
+   - `host`: IP, domain TCP hoặc URL `ws://` / `wss://` (VD: `sv.example.com` hoặc `wss://nrobang.xyz/game-ws` / `game.nrobang.xyz`).
+   - `port`: mặc định `14445` (hoặc `443` với `wss://`).
    - `mode`: `session` hoặc `account` (nếu chọn `account`, nhập `username` và `password` — mật khẩu được che tự động bằng `::add-mask::` trong log).
-   - `zooms`, `types`, `ranges`, `img_names`, `advanced`.
+   - `zooms`, `types`, `ranges`, `img_names`, `advanced` (hỗ trợ thêm `senddelay=22`, `sequential=1`).
 3. Chờ chạy xong rồi tải file `nro-res-<số>.zip` ở mục **Artifacts**.
 4. Mở Web UI (`index.html`) → tab **Kho Res & Lọc ZIP** → kéo thả file ZIP vừa tải để xem và lọc xuất lại.
 
-### 2. Chạy Web UI + Bridge trên máy (hỗ trợ cả `127.0.0.1` / LAN)
+### 3. Chạy Web UI + Bridge trên máy (hỗ trợ cả `127.0.0.1` / LAN)
 
-Yêu cầu **Node.js 20+** (không cần `npm install` thêm bất kỳ gói nào):
+Yêu cầu **Node.js 22+** (khuyến nghị Node 22+ để có `WebSocket` client tích hợp sẵn, không cần `npm install` thêm bất kỳ gói nào):
 
 ```bash
-# Khởi chạy cả Web UI lẫn WS-TCP Bridge trên http://127.0.0.1:8080
+# Khởi chạy cả Web UI lẫn WS Bridge trên http://127.0.0.1:8080
 npm run serve
 ```
 
@@ -45,16 +54,18 @@ Hoặc chỉ bật Bridge để kết nối từ trang Web UI trên GitHub Pages
 npm run bridge
 ```
 
-### 3. Chạy CLI trực tiếp (Terminal / GitHub Codespaces)
+### 4. Chạy CLI trực tiếp (Terminal / GitHub Codespaces)
 
 ```bash
 node cli/nro-res.mjs \
-  --host sv.example.com \
-  --port 14445 \
+  --host wss://nrobang.xyz/game-ws \
+  --port 443 \
   --mode session \
   --zooms 1,2,3,4 \
-  --types ImgSources,ImgByName,Icon,BgItem,Effect,Mob \
-  --ranges icon:0-18000,bgItem:0-400,effect:0-1100,mob:0-120 \
+  --types ImgSources,ImgByName,Icon,BgItem,Mob \
+  --ranges icon:0-32767,bgItem:0-800,mob:0-150 \
+  --send-delay 22 \
+  --sequential 1 \
   --out ./res \
   --zip ./nro-res.zip
 ```
@@ -62,11 +73,11 @@ node cli/nro-res.mjs \
 ## Cấu trúc dự án
 
 - `.github/workflows/pull-res.yml`: Workflow GitHub Actions kéo res và upload artifact.
-- `shared/nro-protocol.js`: Lõi giao thức NRO (Reader, Writer, Session XOR, Puller, StorePaths) chạy chung cho cả Browser và Node.js.
+- `shared/nro-protocol.js`: Lõi giao thức NRO (Reader, Writer, Session XOR, WebSocket transport, Puller, StorePaths) chạy chung cho cả Browser và Node.js.
 - `shared/zip.js`: Trình đọc/ghi ZIP thuần JS hỗ trợ UTF-8, Store/Deflate và ZIP64.
 - `cli/nro-res.mjs`: Công cụ dòng lệnh kéo res & tạo báo cáo.
 - `cli/serve.mjs`: Server local phục vụ Web UI + WS Bridge.
-- `bridge/nro-bridge.mjs`: Cầu nối WebSocket ↔ TCP thuần Node.js.
+- `bridge/nro-bridge.mjs`: Cầu nối WebSocket ↔ TCP / WebSocket thuần Node.js.
 - `index.html`, `styles.css`, `app.js`: Giao diện Web Studio.
 - `tests/`: Mock server NRO & bộ kiểm thử tự động (`npm test`).
 

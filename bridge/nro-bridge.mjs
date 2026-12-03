@@ -179,7 +179,32 @@ export function attachBridgeUpgrade(httpServer, { allowAllOrigins = false, quiet
     );
     wsSocket.setNoDelay(true);
 
+    const WS_ALIASES = {
+      'game.nrobang.xyz': 'wss://nrobang.xyz/game-ws',
+      'nrobang.xyz': 'wss://nrobang.xyz/game-ws',
+      'nrobang.xyz/game-ws': 'wss://nrobang.xyz/game-ws',
+    };
+
+    const resolveBridgeTarget = (rawHost, rawPort) => {
+      const trimmed = String(rawHost || '').trim();
+      const port = Number.parseInt(rawPort, 10) || 14445;
+      if (/^wss?:\/\//i.test(trimmed)) {
+        return { kind: 'ws', url: trimmed, host: trimmed, port };
+      }
+      const m = trimmed.match(/^([^/:]+):(\d+)$/);
+      const cleanHost = m ? m[1] : trimmed;
+      const cleanPort = m ? Number.parseInt(m[2], 10) || port : port;
+      const lower = cleanHost.toLowerCase();
+      const lowerRaw = trimmed.toLowerCase().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      const alias = WS_ALIASES[lower] || WS_ALIASES[lowerRaw];
+      if (alias) {
+        return { kind: 'ws', url: alias, host: cleanHost, port: 443 };
+      }
+      return { kind: 'tcp', url: null, host: cleanHost, port: cleanPort };
+    };
+
     let tcpSocket = null;
+    let upstreamWs = null;
     let wsClosed = false;
 
     const sendJson = (obj) => {
@@ -191,8 +216,7 @@ export function attachBridgeUpgrade(httpServer, { allowAllOrigins = false, quiet
       }
     };
 
-    const cleanup = () => {
-      wsClosed = true;
+    const closeUpstreams = () => {
       if (tcpSocket) {
         try {
           tcpSocket.destroy();
@@ -201,6 +225,19 @@ export function attachBridgeUpgrade(httpServer, { allowAllOrigins = false, quiet
         }
         tcpSocket = null;
       }
+      if (upstreamWs) {
+        try {
+          upstreamWs.close();
+        } catch {
+          // ignore
+        }
+        upstreamWs = null;
+      }
+    };
+
+    const cleanup = () => {
+      wsClosed = true;
+      closeUpstreams();
     };
 
     wsSocket.on('close', cleanup);
@@ -219,20 +256,91 @@ export function attachBridgeUpgrade(httpServer, { allowAllOrigins = false, quiet
           return;
         }
         if (msg.type === 'close') {
-          if (tcpSocket) {
-            tcpSocket.destroy();
-            tcpSocket = null;
-          }
+          closeUpstreams();
           return;
         }
         if (msg.type === 'connect') {
-          if (tcpSocket) {
-            tcpSocket.destroy();
-            tcpSocket = null;
-          }
-          const host = String(msg.host || '').trim();
-          const port = Number.parseInt(msg.port, 10);
+          closeUpstreams();
+          const target = resolveBridgeTarget(msg.host, msg.port);
           const timeout = Math.max(1000, Number.parseInt(msg.timeout || 15000, 10));
+
+          if (target.kind === 'ws') {
+            if (typeof globalThis.WebSocket !== 'function') {
+              sendJson({ type: 'error', message: 'Node.js phiên bản hiện tại không hỗ trợ WebSocket upstream (cần Node 22+)' });
+              return;
+            }
+            if (!quiet) {
+              console.log(`[Bridge] -> Kết nối WS ${target.url}`);
+            }
+            let settled = false;
+            let remoteWs;
+            try {
+              remoteWs = new globalThis.WebSocket(target.url);
+            } catch (err) {
+              sendJson({ type: 'error', message: `URL WebSocket không hợp lệ: ${err.message}` });
+              return;
+            }
+            remoteWs.binaryType = 'arraybuffer';
+            upstreamWs = remoteWs;
+
+            const timer = setTimeout(() => {
+              if (!settled) {
+                settled = true;
+                try {
+                  remoteWs.close();
+                } catch {
+                  // ignore
+                }
+                sendJson({
+                  type: 'error',
+                  message: `Kết nối ${target.url} quá thời gian (${timeout}ms)`,
+                });
+              }
+            }, timeout);
+
+            remoteWs.addEventListener('open', () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              sendJson({ type: 'connected', host: target.url, port: target.port });
+            });
+
+            remoteWs.addEventListener('message', (ev) => {
+              if (wsClosed || wsSocket.destroyed) return;
+              if (ev.data instanceof ArrayBuffer) {
+                try {
+                  wsSocket.write(encodeWsFrame(0x2, Buffer.from(ev.data)));
+                } catch {
+                  closeUpstreams();
+                }
+              }
+            });
+
+            remoteWs.addEventListener('error', () => {
+              clearTimeout(timer);
+              if (!settled) {
+                settled = true;
+                sendJson({ type: 'error', message: `Kết nối WS ${target.url} lỗi` });
+              } else {
+                sendJson({ type: 'error', message: `Lỗi WebSocket upstream (${target.url})` });
+              }
+            });
+
+            remoteWs.addEventListener('close', () => {
+              clearTimeout(timer);
+              if (upstreamWs === remoteWs) upstreamWs = null;
+              if (!settled) {
+                settled = true;
+                sendJson({ type: 'error', message: `Server đóng kết nối ${target.url}` });
+              } else {
+                sendJson({ type: 'closed' });
+              }
+            });
+            return;
+          }
+
+          const host = target.host;
+          const port = target.port;
           if (!host || !Number.isFinite(port) || port < 1 || port > 65535) {
             sendJson({ type: 'error', message: 'Host hoặc Port không hợp lệ' });
             return;
@@ -305,6 +413,8 @@ export function attachBridgeUpgrade(httpServer, { allowAllOrigins = false, quiet
       onBinary(buf) {
         if (tcpSocket && !tcpSocket.destroyed) {
           tcpSocket.write(buf);
+        } else if (upstreamWs && upstreamWs.readyState === 1) {
+          upstreamWs.send(buf);
         }
       },
       onClose: cleanup,

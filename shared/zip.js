@@ -173,31 +173,86 @@ export async function buildZip(entries, { compress = true, onProgress } = {}) {
     }
   }
 
+  const writeU64 = (dv, pos, val) => {
+    const big = BigInt(val);
+    dv.setUint32(pos, Number(big & 0xffffffffn), true);
+    dv.setUint32(pos + 4, Number((big >> 32n) & 0xffffffffn), true);
+  };
+
   const centralChunks = [];
   let centralSize = 0;
   for (const rec of localRecords) {
-    const ch = new Uint8Array(46 + rec.nameBytes.length);
+    const needZip64Entry =
+      rec.compSize >= 0xffffffff || rec.uncompSize >= 0xffffffff || rec.offset >= 0xffffffff;
+    let extraLen = 0;
+    let zip64Extra = null;
+    if (needZip64Entry) {
+      const fields = [];
+      if (rec.uncompSize >= 0xffffffff) fields.push(rec.uncompSize);
+      if (rec.compSize >= 0xffffffff) fields.push(rec.compSize);
+      if (rec.offset >= 0xffffffff) fields.push(rec.offset);
+      extraLen = 4 + fields.length * 8;
+      zip64Extra = new Uint8Array(extraLen);
+      const exDv = new DataView(zip64Extra.buffer);
+      exDv.setUint16(0, 0x0001, true);
+      exDv.setUint16(2, fields.length * 8, true);
+      for (let f = 0; f < fields.length; f++) {
+        writeU64(exDv, 4 + f * 8, fields[f]);
+      }
+    }
+
+    const ch = new Uint8Array(46 + rec.nameBytes.length + extraLen);
     const dv = new DataView(ch.buffer);
     dv.setUint32(0, 0x02014b50, true); // Central directory signature
-    dv.setUint16(4, 20, true); // Version made by
-    dv.setUint16(6, 20, true); // Version needed
+    dv.setUint16(4, needZip64Entry ? 45 : 20, true); // Version made by
+    dv.setUint16(6, needZip64Entry ? 45 : 20, true); // Version needed
     dv.setUint16(8, 0x0800, true); // UTF-8
     dv.setUint16(10, rec.method, true);
     dv.setUint16(12, dosTime, true);
     dv.setUint16(14, dosDate, true);
     dv.setUint32(16, rec.crc, true);
-    dv.setUint32(20, rec.compSize, true);
-    dv.setUint32(24, rec.uncompSize, true);
+    dv.setUint32(20, rec.compSize >= 0xffffffff ? 0xffffffff : rec.compSize, true);
+    dv.setUint32(24, rec.uncompSize >= 0xffffffff ? 0xffffffff : rec.uncompSize, true);
     dv.setUint16(28, rec.nameBytes.length, true);
-    dv.setUint16(30, 0, true); // Extra len
+    dv.setUint16(30, extraLen, true); // Extra len
     dv.setUint16(32, 0, true); // Comment len
     dv.setUint16(34, 0, true); // Disk number
     dv.setUint16(36, 0, true); // Internal attrs
     dv.setUint32(38, 0, true); // External attrs
-    dv.setUint32(42, rec.offset >>> 0, true);
+    dv.setUint32(42, rec.offset >= 0xffffffff ? 0xffffffff : rec.offset, true);
     ch.set(rec.nameBytes, 46);
+    if (zip64Extra) ch.set(zip64Extra, 46 + rec.nameBytes.length);
     centralChunks.push(ch);
     centralSize += ch.length;
+  }
+
+  const needZip64 =
+    localRecords.length >= 0xffff || centralSize >= 0xffffffff || offset >= 0xffffffff;
+
+  let zip64TrailerSize = 0;
+  let zip64Eocd = null;
+  let zip64Locator = null;
+  if (needZip64) {
+    zip64Eocd = new Uint8Array(56);
+    const z64 = new DataView(zip64Eocd.buffer);
+    z64.setUint32(0, 0x06064b50, true);
+    writeU64(z64, 4, 44);
+    z64.setUint16(12, 45, true);
+    z64.setUint16(14, 45, true);
+    z64.setUint32(16, 0, true);
+    z64.setUint32(20, 0, true);
+    writeU64(z64, 24, localRecords.length);
+    writeU64(z64, 32, localRecords.length);
+    writeU64(z64, 40, centralSize);
+    writeU64(z64, 48, offset);
+
+    zip64Locator = new Uint8Array(20);
+    const loc = new DataView(zip64Locator.buffer);
+    loc.setUint32(0, 0x07064b50, true);
+    loc.setUint32(4, 0, true);
+    writeU64(loc, 8, offset + centralSize);
+    loc.setUint32(16, 1, true);
+    zip64TrailerSize = zip64Eocd.length + zip64Locator.length;
   }
 
   const eocd = new Uint8Array(22);
@@ -205,13 +260,14 @@ export async function buildZip(entries, { compress = true, onProgress } = {}) {
   eocdDv.setUint32(0, 0x06054b50, true); // EOCD signature
   eocdDv.setUint16(4, 0, true);
   eocdDv.setUint16(6, 0, true);
-  eocdDv.setUint16(8, localRecords.length & 0xffff, true);
-  eocdDv.setUint16(10, localRecords.length & 0xffff, true);
-  eocdDv.setUint32(12, centralSize >>> 0, true);
-  eocdDv.setUint32(16, offset >>> 0, true);
+  const clampedCount = localRecords.length >= 0xffff ? 0xffff : localRecords.length;
+  eocdDv.setUint16(8, clampedCount, true);
+  eocdDv.setUint16(10, clampedCount, true);
+  eocdDv.setUint32(12, centralSize >= 0xffffffff ? 0xffffffff : centralSize, true);
+  eocdDv.setUint32(16, offset >= 0xffffffff ? 0xffffffff : offset, true);
   eocdDv.setUint16(20, 0, true); // Comment len
 
-  const totalSize = offset + centralSize + eocd.length;
+  const totalSize = offset + centralSize + zip64TrailerSize + eocd.length;
   const out = new Uint8Array(totalSize);
   let pos = 0;
   for (const rec of localRecords) {
@@ -223,6 +279,12 @@ export async function buildZip(entries, { compress = true, onProgress } = {}) {
   for (const ch of centralChunks) {
     out.set(ch, pos);
     pos += ch.length;
+  }
+  if (zip64Eocd && zip64Locator) {
+    out.set(zip64Eocd, pos);
+    pos += zip64Eocd.length;
+    out.set(zip64Locator, pos);
+    pos += zip64Locator.length;
   }
   out.set(eocd, pos);
   return out;

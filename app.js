@@ -4,8 +4,10 @@ import {
   NroPuller,
   PullAbortedError,
   PullCancelledError,
+  createWebSocketTransport,
   formatHex,
   normalizeOptions,
+  resolveServerTarget,
 } from './shared/nro-protocol.js';
 import { buildZip, readZip } from './shared/zip.js';
 
@@ -40,7 +42,8 @@ function triggerDownloadBlob(blob, filename) {
 
 // --- State ---
 const state = {
-  runner: 'actions', // 'actions' | 'bridge'
+  runner: 'actions', // 'actions' | 'bridge' | 'ws'
+  lastTargetKind: null,
   running: false,
   cancelled: false,
   activeRunId: null,
@@ -106,8 +109,10 @@ function setRunnerMode(runner) {
   state.runner = runner;
   $('btnRunnerActions').classList.toggle('is-active', runner === 'actions');
   $('btnRunnerBridge').classList.toggle('is-active', runner === 'bridge');
+  $('btnRunnerWs').classList.toggle('is-active', runner === 'ws');
   $('runnerActionsBox').classList.toggle('is-hidden', runner !== 'actions');
   $('runnerBridgeBox').classList.toggle('is-hidden', runner !== 'bridge');
+  $('runnerWsBox').classList.toggle('is-hidden', runner !== 'ws');
   saveSettings();
 }
 
@@ -144,6 +149,7 @@ function setRunningUI(running) {
     'ghBranch',
     'ghToken',
     'bridgeUrl',
+    'cboServerPreset',
     'txtHost',
     'numPort',
     'cboMode',
@@ -170,11 +176,14 @@ function setRunningUI(running) {
     'numSessions',
     'numWindow',
     'numTimeout',
+    'numSendDelay',
+    'chkSequentialZooms',
     'chkAutoReconnect',
     'chkImgAuto',
     'txtNames',
     'btnRunnerActions',
     'btnRunnerBridge',
+    'btnRunnerWs',
   ];
   for (const id of fieldsToLock) {
     const el = $(id);
@@ -187,6 +196,7 @@ function setRunningUI(running) {
 function saveSettings() {
   const data = {
     runner: state.runner,
+    serverPreset: $('cboServerPreset').value,
     ghRepo: $('ghRepo').value.trim(),
     ghBranch: $('ghBranch').value.trim(),
     bridgeUrl: $('bridgeUrl').value.trim(),
@@ -218,6 +228,8 @@ function saveSettings() {
     sessions: $('numSessions').value,
     window: $('numWindow').value,
     timeout: $('numTimeout').value,
+    sendDelay: $('numSendDelay').value,
+    sequentialZooms: $('chkSequentialZooms').checked,
     reconnect: $('chkAutoReconnect').checked,
     namesAll: $('chkImgAuto').checked,
     namesText: $('txtNames').value,
@@ -232,6 +244,67 @@ function saveSettings() {
   }
 }
 
+function syncPresetAndTargetHints({ applyWsDefaults = false } = {}) {
+  const host = $('txtHost').value.trim();
+  const port = Number.parseInt($('numPort').value, 10) || 14445;
+  const target = resolveServerTarget(host, port);
+  const isNroBang = target.kind === 'ws' && target.url === 'wss://nrobang.xyz/game-ws';
+  $('cboServerPreset').value = isNroBang ? 'nrobang' : 'custom';
+
+  if (applyWsDefaults && target.kind === 'ws' && state.lastTargetKind !== 'ws') {
+    const curDelay = $('numSendDelay').value.trim();
+    if (curDelay === '' || curDelay === '0') {
+      $('numSendDelay').value = '22';
+    }
+    if (!$('chkSequentialZooms').checked) {
+      $('chkSequentialZooms').checked = true;
+    }
+  }
+  state.lastTargetKind = target.kind;
+  return target;
+}
+
+function applyServerPreset(preset) {
+  if (preset !== 'nrobang') {
+    saveSettings();
+    return;
+  }
+  $('txtHost').value = 'wss://nrobang.xyz/game-ws';
+  $('numPort').value = '443';
+  $('cboMode').value = 'session';
+  $('chkImgSources').checked = true;
+  $('chkImgByName').checked = true;
+  $('chkIcon').checked = true;
+  $('chkBgItem').checked = true;
+  $('chkEffect').checked = false;
+  $('chkMob').checked = true;
+  $('chkImgAuto').checked = true;
+  $('numIconFrom').value = '0';
+  $('numIconTo').value = '32767';
+  $('numBgItemFrom').value = '0';
+  $('numBgItemTo').value = '800';
+  $('numMobFrom').value = '0';
+  $('numMobTo').value = '150';
+  $('numWindow').value = '120';
+  $('numTimeout').value = '8000';
+  $('numSendDelay').value = '22';
+  $('chkSequentialZooms').checked = true;
+
+  const bangVersion = 'Pc platform xxx|2.6.7';
+  if (DEFAULT_VERSIONS.includes(bangVersion)) {
+    $('txtVersion').value = bangVersion;
+    $('cboVersionPreset').value = bangVersion;
+  }
+
+  state.lastTargetKind = 'ws';
+  updateAccountFieldState();
+  if (state.runner === 'bridge' || (state.runner === 'actions' && !$('ghToken').value.trim())) {
+    setRunnerMode('ws');
+  } else {
+    saveSettings();
+  }
+}
+
 function loadSettings() {
   $('ghRepo').value = detectDefaultRepo();
   $('bridgeUrl').value = detectDefaultBridgeUrl();
@@ -241,55 +314,65 @@ function loadSettings() {
     $('chkSaveToken').checked = true;
   }
 
+  let savedRunner = null;
+  let migrateWsDefaults = true;
   try {
     const raw = localStorage.getItem(STORAGE_KEY_SETTINGS);
-    if (!raw) return;
-    const s = JSON.parse(raw);
-    if (s.ghRepo) $('ghRepo').value = s.ghRepo;
-    if (s.ghBranch) $('ghBranch').value = s.ghBranch;
-    if (s.bridgeUrl) $('bridgeUrl').value = s.bridgeUrl;
-    if (s.host !== undefined) $('txtHost').value = s.host;
-    if (s.port) $('numPort').value = s.port;
-    if (s.mode) $('cboMode').value = s.mode;
-    if (s.user !== undefined) $('txtUser').value = s.user;
-    if (s.version) {
-      $('txtVersion').value = s.version;
-      const preset = DEFAULT_VERSIONS.includes(s.version) ? s.version : 'custom';
-      $('cboVersionPreset').value = preset;
-    }
-    if (Array.isArray(s.zooms) && s.zooms.length === 4) {
-      $('chkZoom1').checked = s.zooms[0];
-      $('chkZoom2').checked = s.zooms[1];
-      $('chkZoom3').checked = s.zooms[2];
-      $('chkZoom4').checked = s.zooms[3];
-    }
-    if (s.imgSources !== undefined) $('chkImgSources').checked = s.imgSources;
-    if (s.imgByName !== undefined) $('chkImgByName').checked = s.imgByName;
-    if (s.icon !== undefined) $('chkIcon').checked = s.icon;
-    if (s.bgItem !== undefined) $('chkBgItem').checked = s.bgItem;
-    if (s.effect !== undefined) $('chkEffect').checked = s.effect;
-    if (s.mob !== undefined) $('chkMob').checked = s.mob;
+    if (raw) {
+      const s = JSON.parse(raw);
+      migrateWsDefaults = s.sendDelay === undefined && s.sequentialZooms === undefined;
+      if (s.ghRepo) $('ghRepo').value = s.ghRepo;
+      if (s.ghBranch) $('ghBranch').value = s.ghBranch;
+      if (s.bridgeUrl) $('bridgeUrl').value = s.bridgeUrl;
+      if (s.host !== undefined) $('txtHost').value = s.host;
+      if (s.port) $('numPort').value = s.port;
+      if (s.mode) $('cboMode').value = s.mode;
+      if (s.user !== undefined) $('txtUser').value = s.user;
+      if (s.version) {
+        $('txtVersion').value = s.version;
+        const preset = DEFAULT_VERSIONS.includes(s.version) ? s.version : 'custom';
+        $('cboVersionPreset').value = preset;
+      }
+      if (Array.isArray(s.zooms) && s.zooms.length === 4) {
+        $('chkZoom1').checked = s.zooms[0];
+        $('chkZoom2').checked = s.zooms[1];
+        $('chkZoom3').checked = s.zooms[2];
+        $('chkZoom4').checked = s.zooms[3];
+      }
+      if (s.imgSources !== undefined) $('chkImgSources').checked = s.imgSources;
+      if (s.imgByName !== undefined) $('chkImgByName').checked = s.imgByName;
+      if (s.icon !== undefined) $('chkIcon').checked = s.icon;
+      if (s.bgItem !== undefined) $('chkBgItem').checked = s.bgItem;
+      if (s.effect !== undefined) $('chkEffect').checked = s.effect;
+      if (s.mob !== undefined) $('chkMob').checked = s.mob;
 
-    if (s.iconFrom !== undefined) $('numIconFrom').value = s.iconFrom;
-    if (s.iconTo !== undefined) $('numIconTo').value = s.iconTo;
-    if (s.bgItemFrom !== undefined) $('numBgItemFrom').value = s.bgItemFrom;
-    if (s.bgItemTo !== undefined) $('numBgItemTo').value = s.bgItemTo;
-    if (s.effectFrom !== undefined) $('numEffectFrom').value = s.effectFrom;
-    if (s.effectTo !== undefined) $('numEffectTo').value = s.effectTo;
-    if (s.mobFrom !== undefined) $('numMobFrom').value = s.mobFrom;
-    if (s.mobTo !== undefined) $('numMobTo').value = s.mobTo;
+      if (s.iconFrom !== undefined) $('numIconFrom').value = s.iconFrom;
+      if (s.iconTo !== undefined) $('numIconTo').value = s.iconTo;
+      if (s.bgItemFrom !== undefined) $('numBgItemFrom').value = s.bgItemFrom;
+      if (s.bgItemTo !== undefined) $('numBgItemTo').value = s.bgItemTo;
+      if (s.effectFrom !== undefined) $('numEffectFrom').value = s.effectFrom;
+      if (s.effectTo !== undefined) $('numEffectTo').value = s.effectTo;
+      if (s.mobFrom !== undefined) $('numMobFrom').value = s.mobFrom;
+      if (s.mobTo !== undefined) $('numMobTo').value = s.mobTo;
 
-    if (s.sessions) $('numSessions').value = s.sessions;
-    if (s.window) $('numWindow').value = s.window;
-    if (s.timeout) $('numTimeout').value = s.timeout;
-    if (s.reconnect !== undefined) $('chkAutoReconnect').checked = s.reconnect;
-    if (s.namesAll !== undefined) $('chkImgAuto').checked = s.namesAll;
-    if (s.namesText !== undefined) $('txtNames').value = s.namesText;
-    if (s.runner === 'bridge' || s.runner === 'actions') {
-      setRunnerMode(s.runner);
+      if (s.sessions) $('numSessions').value = s.sessions;
+      if (s.window) $('numWindow').value = s.window;
+      if (s.timeout) $('numTimeout').value = s.timeout;
+      if (s.sendDelay !== undefined) $('numSendDelay').value = s.sendDelay;
+      if (s.sequentialZooms !== undefined) $('chkSequentialZooms').checked = s.sequentialZooms;
+      if (s.reconnect !== undefined) $('chkAutoReconnect').checked = s.reconnect;
+      if (s.namesAll !== undefined) $('chkImgAuto').checked = s.namesAll;
+      if (s.namesText !== undefined) $('txtNames').value = s.namesText;
+      if (s.runner === 'bridge' || s.runner === 'actions' || s.runner === 'ws') {
+        savedRunner = s.runner;
+      }
     }
   } catch {
     // ignore corrupt saved state
+  }
+  syncPresetAndTargetHints({ applyWsDefaults: migrateWsDefaults });
+  if (savedRunner) {
+    setRunnerMode(savedRunner);
   }
   updateAccountFieldState();
   updateActionsLink();
@@ -299,11 +382,14 @@ function loadSettings() {
 function buildOptions() {
   const host = $('txtHost').value.trim();
   if (!host) {
-    alert('Nhập IP/Host của server.');
+    alert('Nhập IP/Host hoặc wss:// của server.');
     $('txtHost').focus();
     return null;
   }
-  const port = Number.parseInt($('numPort').value, 10);
+  const rawPort = $('numPort').value.trim();
+  const parsedPort = rawPort ? Number.parseInt(rawPort, 10) : NaN;
+  const targetPreview = resolveServerTarget(host, Number.isFinite(parsedPort) ? parsedPort : 14445);
+  const port = Number.isFinite(parsedPort) ? parsedPort : targetPreview.port;
   if (!port || port < 1 || port > 65535) {
     alert('Nhập Port hợp lệ (1..65535).');
     $('numPort').focus();
@@ -357,6 +443,9 @@ function buildOptions() {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const sendDelayRaw = $('numSendDelay').value.trim();
+  const parsedSendDelay = sendDelayRaw === '' ? undefined : Number.parseInt(sendDelayRaw, 10);
+
   return normalizeOptions({
     host,
     port,
@@ -384,6 +473,11 @@ function buildOptions() {
     sessions: Number.parseInt($('numSessions').value, 10) || 1,
     window: Number.parseInt($('numWindow').value, 10) || 48,
     timeout: Number.parseInt($('numTimeout').value, 10) || 6000,
+    sendDelay:
+      parsedSendDelay !== undefined && Number.isFinite(parsedSendDelay) && parsedSendDelay >= 0
+        ? parsedSendDelay
+        : undefined,
+    sequentialZooms: $('chkSequentialZooms').checked,
     reconnect: $('chkAutoReconnect').checked,
   });
 }
@@ -637,32 +731,60 @@ function recordPulledFile({ path, data }) {
   }
 }
 
-async function runViaBridge(options) {
-  const bridgeUrl = $('bridgeUrl').value.trim();
-  if (!bridgeUrl) {
-    alert('Nhập địa chỉ WebSocket Bridge.');
-    return;
-  }
+function createDirectWsTransport() {
+  return async (host, port, timeoutMs) => {
+    const target = resolveServerTarget(host, port);
+    if (target.kind !== 'ws' || !target.url) {
+      throw new PullAbortedError(
+        `Server "${host}:${port}" dùng TCP thuần — trình duyệt không mở TCP socket trực tiếp được. Hãy chuyển sang Node.js Bridge hoặc GitHub Actions.`
+      );
+    }
+    const transport = await createWebSocketTransport(target.url, timeoutMs, WebSocket);
+    const tracked = {
+      write(uint8) {
+        transport.write(uint8);
+      },
+      close() {
+        state.activeSockets.delete(tracked);
+        transport.close();
+      },
+      onData(cb) {
+        transport.onData(cb);
+      },
+      onClose(cb) {
+        transport.onClose(cb);
+      },
+      onError(cb) {
+        transport.onError(cb);
+      },
+    };
+    state.activeSockets.add(tracked);
+    transport.onClose(() => {
+      state.activeSockets.delete(tracked);
+    });
+    return tracked;
+  };
+}
 
+async function runPullWorkers(options, { modeLabel, targetLabel, createTransport, onFinished }) {
   clearPulledSession();
   $('actionsMonitor').classList.add('is-hidden');
   resetZoomTable(options.zooms);
   state.cancelled = false;
   setRunningUI(true);
-  setOverallStatus('Đang kéo qua Bridge...');
-  appendLog(`Bắt đầu kéo qua Bridge (${bridgeUrl}) -> ${options.host}:${options.port}`);
+  setOverallStatus(`Đang kéo qua ${modeLabel}...`);
+  appendLog(`Bắt đầu kéo qua ${modeLabel} -> ${targetLabel}`);
 
-  const createTransport = createWsTransport(bridgeUrl);
-  const workersByZoom = new Map();
-  const tasks = [];
-
+  const activeZooms = [];
   for (let z = 1; z <= 4; z++) {
-    if (!options.zooms[z - 1]) continue;
+    if (options.zooms[z - 1]) activeZooms.push(z);
+  }
+
+  const runSingleZoom = async (zoomNum) => {
     const workerInfos = new Array(options.sessions);
-    workersByZoom.set(z, workerInfos);
+    const zoomTasks = [];
 
     for (let part = 0; part < options.sessions; part++) {
-      const zoomNum = z;
       const partIdx = part;
       const puller = new NroPuller({
         options: { ...options },
@@ -693,7 +815,7 @@ async function runViaBridge(options) {
         isCancelled: () => state.cancelled,
       });
 
-      tasks.push(
+      zoomTasks.push(
         puller.run().catch((err) => {
           if (err instanceof PullCancelledError) {
             appendLog(`[x${zoomNum}#${partIdx + 1}] đã dừng`);
@@ -703,17 +825,73 @@ async function runViaBridge(options) {
         })
       );
     }
-  }
 
-  await Promise.allSettled(tasks);
-  setRunningUI(false);
-  const totals = updateZoomTotals();
-  setOverallStatus(
-    state.cancelled
-      ? `Đã dừng: lưu ${totals.saved} file, thiếu ${totals.missing}, lỗi ${totals.failed}`
-      : `Xong: lưu ${totals.saved} file, thiếu ${totals.missing}, lỗi ${totals.failed}`
-  );
-  testBridgeConnection();
+    await Promise.allSettled(zoomTasks);
+  };
+
+  try {
+    if (options.sequentialZooms && activeZooms.length > 1) {
+      appendLog(
+        `Chế độ kéo từng zoom: chạy lần lượt ${activeZooms.map((z) => `x${z}`).join(' -> ')}`
+      );
+      for (const z of activeZooms) {
+        if (state.cancelled) break;
+        await runSingleZoom(z);
+      }
+    } else {
+      await Promise.allSettled(activeZooms.map((z) => runSingleZoom(z)));
+    }
+  } finally {
+    setRunningUI(false);
+    const totals = updateZoomTotals();
+    setOverallStatus(
+      state.cancelled
+        ? `Đã dừng: lưu ${totals.saved} file, thiếu ${totals.missing}, lỗi ${totals.failed}`
+        : `Xong: lưu ${totals.saved} file, thiếu ${totals.missing}, lỗi ${totals.failed}`
+    );
+    if (typeof onFinished === 'function') {
+      onFinished();
+    }
+  }
+}
+
+async function runViaBridge(options) {
+  const bridgeUrl = $('bridgeUrl').value.trim();
+  if (!bridgeUrl) {
+    alert('Nhập địa chỉ WebSocket Bridge.');
+    return;
+  }
+  const target = resolveServerTarget(options.host, options.port);
+  const targetLabel =
+    target.kind === 'ws'
+      ? `${target.url} (qua ${bridgeUrl})`
+      : `${options.host}:${options.port} (qua ${bridgeUrl})`;
+
+  await runPullWorkers(options, {
+    modeLabel: 'Bridge',
+    targetLabel,
+    createTransport: createWsTransport(bridgeUrl),
+    onFinished: testBridgeConnection,
+  });
+}
+
+async function runViaDirectWs(options) {
+  const target = resolveServerTarget(options.host, options.port);
+  if (target.kind !== 'ws' || !target.url) {
+    alert(
+      `Host "${options.host}" dùng TCP thuần nên trình duyệt không kết nối trực tiếp được.\nHãy nhập URL ws:///wss:// (hoặc host game.nrobang.xyz / Preset SV Băng Giá), hoặc chuyển sang Node.js Bridge / GitHub Actions.`
+    );
+    return;
+  }
+  const targetLabel = target.aliasFrom
+    ? `${target.url} (từ ${target.aliasFrom})`
+    : target.url;
+
+  await runPullWorkers(options, {
+    modeLabel: 'WebSocket Trực tiếp',
+    targetLabel,
+    createTransport: createDirectWsTransport(),
+  });
 }
 
 // --- GitHub Actions Runner ---
@@ -772,6 +950,8 @@ function buildWorkflowInputs(options) {
     `reconnect=${options.reconnect ? 1 : 0}`,
     `window=${options.window}`,
     `timeout=${options.timeout}`,
+    `senddelay=${options.sendDelay}`,
+    `sequential=${options.sequentialZooms ? 1 : 0}`,
   ].join(',');
 
   return {
@@ -1278,6 +1458,20 @@ function bindEvents() {
 
   $('btnRunnerActions').onclick = () => setRunnerMode('actions');
   $('btnRunnerBridge').onclick = () => setRunnerMode('bridge');
+  $('btnRunnerWs').onclick = () => setRunnerMode('ws');
+
+  $('cboServerPreset').onchange = () => {
+    applyServerPreset($('cboServerPreset').value);
+  };
+
+  $('txtHost').addEventListener('input', () => {
+    syncPresetAndTargetHints({ applyWsDefaults: true });
+    saveSettings();
+  });
+
+  $('numPort').addEventListener('input', () => {
+    syncPresetAndTargetHints({ applyWsDefaults: false });
+  });
 
   $('ghRepo').oninput = () => {
     updateActionsLink();
@@ -1358,6 +1552,8 @@ function bindEvents() {
     saveSettings();
     if (state.runner === 'actions') {
       await runViaGitHubActions(options);
+    } else if (state.runner === 'ws') {
+      await runViaDirectWs(options);
     } else {
       await runViaBridge(options);
     }

@@ -12,7 +12,9 @@ import {
   DEFAULT_VERSIONS,
   NroPuller,
   PullCancelledError,
+  createWebSocketTransport,
   normalizeOptions,
+  resolveServerTarget,
 } from '../shared/nro-protocol.js';
 import { buildZip } from '../shared/zip.js';
 
@@ -92,6 +94,14 @@ function createTcpTransport(host, port, timeoutMs) {
   });
 }
 
+function createCliTransport(host, port, timeoutMs) {
+  const target = resolveServerTarget(host, port);
+  if (target.kind === 'ws') {
+    return createWebSocketTransport(target.url, timeoutMs);
+  }
+  return createTcpTransport(target.host, target.port, timeoutMs);
+}
+
 function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
@@ -151,6 +161,8 @@ function parseAdvanced(str, base) {
     else if (key === 'sessions') base.sessions = Number.parseInt(val, 10) || 1;
     else if (key === 'window') base.window = Number.parseInt(val, 10) || 48;
     else if (key === 'timeout') base.timeout = Number.parseInt(val, 10) || 6000;
+    else if (key === 'senddelay' || key === 'delay') base.sendDelay = Number.parseInt(val, 10) || 0;
+    else if (key === 'sequential' || key === 'sequentialzooms') base.sequentialZooms = val !== '0' && val !== 'false';
     else if (key === 'connecttimeout') base.connectTimeout = Number.parseInt(val, 10) || 15000;
     else if (key === 'idletimeout') base.idleTimeout = Number.parseInt(val, 10) || 30000;
     else if (key === 'reconnect') base.reconnect = val !== '0' && val !== 'false';
@@ -209,11 +221,11 @@ function printHelp() {
 NRO Resource Tool CLI
 
 Cách dùng:
-  node cli/nro-res.mjs --host <ip> [--port 14445] [options]
+  node cli/nro-res.mjs --host <ip|wss://url> [--port 14445] [options]
 
 Tuỳ chọn:
-  --host <ip/domain>     IP hoặc domain server NRO (bắt buộc)
-  --port <port>          Port server (mặc định: 14445)
+  --host <ip|wss://url>  IP, domain hoặc URL wss:// server NRO (VD: wss://nrobang.xyz/game-ws)
+  --port <port>          Port server (mặc định: 14445, wss dùng 443)
   --mode <session|account> Chế độ kết nối (mặc định: session)
   --user <username>      Tài khoản (khi mode=account)
   --pass <password>      Mật khẩu (ưu tiên dùng biến môi trường NRO_PASS)
@@ -221,7 +233,7 @@ Tuỳ chọn:
   --types <list>         ImgSources,ImgByName,Icon,BgItem,Effect,Mob (mặc định: all)
   --ranges <spec>        VD: icon:0-18000,bgItem:0-400,effect:0-1100,mob:0-120
   --img-names <spec>     "auto", "none", hoặc "auto,ten1,ten2"
-  --advanced <spec>      VD: "version=Pc platform xxx|2.4.7,sessions=2,reconnect=1,window=48,timeout=6000"
+  --advanced <spec>      VD: "version=Pc platform xxx|2.4.7,sessions=1,reconnect=1,window=48,timeout=6000,senddelay=22"
   --out <dir>            Thư mục lưu file (mặc định: ./res)
   --zip <file.zip>       Đóng gói thêm file ZIP sau khi kéo xong
   --help                 Hiện hướng dẫn này
@@ -266,6 +278,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   if (args.sessions) raw.sessions = Number.parseInt(args.sessions, 10);
   if (args.window) raw.window = Number.parseInt(args.window, 10);
   if (args.timeout) raw.timeout = Number.parseInt(args.timeout, 10);
+  if (args['send-delay'] !== undefined) raw.sendDelay = Number.parseInt(args['send-delay'], 10);
+  if (args.sequential !== undefined) raw.sequentialZooms = args.sequential !== 'false' && args.sequential !== '0';
   if (args.reconnect !== undefined) raw.reconnect = args.reconnect !== 'false' && args.reconnect !== '0';
 
   const options = normalizeOptions(raw);
@@ -320,19 +334,26 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   process.on('SIGTERM', onSignal);
 
   const zoomStates = new Map(); // zoom -> Array<workerInfo>
+  const target = resolveServerTarget(options.host, options.port);
+  const zoomGroups = [];
   const tasks = [];
   const startedAt = Date.now();
 
+  const serverLabel = target.kind === 'ws'
+    ? `${target.url}${target.aliasFrom ? ` (tự chuyển từ ${target.aliasFrom})` : ''} [WebSocket]`
+    : `${target.host}:${target.port} [TCP]`;
+
   console.log(
-    `[NroResTool] Server: ${options.host}:${options.port} | Mode: ${
+    `[NroResTool] Server: ${serverLabel} | Mode: ${
       options.byAccount ? `Account (${options.user})` : 'Session'
-    } | Version: ${options.version} | Sessions/zoom: ${options.sessions}`
+    } | Version: ${options.version} | Sessions/zoom: ${options.sessions} | Delay: ${options.sendDelay}ms | Zoom mode: ${options.sequentialZooms ? 'tuần tự' : 'song song'}`
   );
 
   for (let z = 1; z <= 4; z++) {
     if (!options.zooms[z - 1]) continue;
     const workerInfos = new Array(options.sessions);
     zoomStates.set(z, workerInfos);
+    const group = [];
 
     for (let part = 0; part < options.sessions; part++) {
       const zoomNum = z;
@@ -342,7 +363,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         zoom: zoomNum,
         part: partIdx,
         parts: options.sessions,
-        createTransport: createTcpTransport,
+        createTransport: createCliTransport,
         onSave: saveResource,
         onLog(msg) {
           console.log(`[x${zoomNum}#${partIdx + 1}] ${msg}`);
@@ -352,11 +373,24 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         },
         isCancelled: () => cancelled,
       });
-      tasks.push(puller.run());
+      group.push(puller);
     }
+    zoomGroups.push(group);
   }
 
-  const results = await Promise.allSettled(tasks);
+  const results = [];
+  if (options.sequentialZooms) {
+    for (const group of zoomGroups) {
+      if (cancelled) break;
+      const batch = await Promise.allSettled(group.map((p) => p.run()));
+      results.push(...batch);
+    }
+  } else {
+    for (const group of zoomGroups) {
+      for (const p of group) tasks.push(p.run());
+    }
+    results.push(...(await Promise.allSettled(tasks)));
+  }
   process.removeListener('SIGINT', onSignal);
   process.removeListener('SIGTERM', onSignal);
 

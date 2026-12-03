@@ -294,12 +294,12 @@ a:hover {
 /* Runner Mode Switch */
 .mode-switch {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 12px;
 }
 
-@media (max-width: 540px) {
+@media (max-width: 720px) {
   .mode-switch {
     grid-template-columns: 1fr;
   }
@@ -369,10 +369,15 @@ a:hover {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
+.cols-5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
 @media (max-width: 640px) {
   .cols-2,
   .cols-host,
-  .cols-4 {
+  .cols-4,
+  .cols-5 {
     grid-template-columns: 1fr;
   }
 }

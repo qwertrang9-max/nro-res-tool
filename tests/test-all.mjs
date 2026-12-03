@@ -8,18 +8,21 @@ import { startBridgeServer } from '../bridge/nro-bridge.mjs';
 import { runCli } from '../cli/nro-res.mjs';
 import { startLocalAppServer } from '../cli/serve.mjs';
 import {
+  DEFAULT_VERSIONS,
   NroPuller,
   NroReader,
   NroSession,
   NroWriter,
   StorePaths,
   cleanFileName,
+  createWebSocketTransport,
   generateImgByNameList,
   normalizeOptions,
+  resolveServerTarget,
   versionNumber,
 } from '../shared/nro-protocol.js';
 import { buildZip, readZip } from '../shared/zip.js';
-import { SAMPLE_PNG, startMockNroServer } from './mock-nro-server.mjs';
+import { SAMPLE_PNG, startMockNroServer, startMockWsNroServer } from './mock-nro-server.mjs';
 
 function testProtocolPrimitives() {
   const w = new NroWriter()
@@ -44,15 +47,46 @@ function testProtocolPrimitives() {
   assert.equal(StorePaths.mobFrame(12), 'Monster/frameHT_NEWBOSS_12');
   assert.equal(StorePaths.mobImage(2, 12, 1), 'Monster/x2/Image/ImageMonster_12_1.png');
 
+  assert.ok(DEFAULT_VERSIONS.includes('Pc platform xxx|2.6.7'));
   const names = generateImgByNameList(['z_custom', 'mount_0'], true);
   assert.ok(names.includes('mount_0_0'));
+  assert.ok(names.includes('aura_off'));
+  assert.ok(names.includes('aura_on_2'));
   assert.ok(names.includes('Skills_60_4_8'));
   assert.ok(names.includes('z_custom'));
   // Ensure ordinal sorting
   for (let i = 1; i < names.length; i++) {
     assert.ok(names[i - 1] < names[i], `Ordinal sort check failed at ${i}`);
   }
-  console.log('✓ Protocol primitives & path cleaning passed');
+
+  const bangAlias = resolveServerTarget('game.nrobang.xyz', 14445);
+  assert.equal(bangAlias.kind, 'ws');
+  assert.equal(bangAlias.url, 'wss://nrobang.xyz/game-ws');
+  assert.equal(bangAlias.port, 443);
+  assert.equal(bangAlias.aliasFrom, 'game.nrobang.xyz');
+
+  const bangRoot = resolveServerTarget('nrobang.xyz', 443);
+  assert.equal(bangRoot.kind, 'ws');
+  assert.equal(bangRoot.url, 'wss://nrobang.xyz/game-ws');
+
+  const directWs = resolveServerTarget('wss://nrobang.xyz/game-ws', 14445);
+  assert.equal(directWs.kind, 'ws');
+  assert.equal(directWs.url, 'wss://nrobang.xyz/game-ws');
+  assert.equal(directWs.aliasFrom, null);
+
+  const tcpTarget = resolveServerTarget('127.0.0.1', 14445);
+  assert.equal(tcpTarget.kind, 'tcp');
+  assert.equal(tcpTarget.url, null);
+
+  const wsOpts = normalizeOptions({ host: 'game.nrobang.xyz', port: 14445 });
+  assert.equal(wsOpts.sendDelay, 22);
+  assert.equal(wsOpts.sequentialZooms, true);
+
+  const tcpOpts = normalizeOptions({ host: '127.0.0.1', port: 14445 });
+  assert.equal(tcpOpts.sendDelay, 0);
+  assert.equal(tcpOpts.sequentialZooms, false);
+
+  console.log('✓ Protocol primitives, aliases, & WS options passed');
 }
 
 function testFragmentedSessionStream() {
@@ -427,12 +461,247 @@ async function testLocalAppServer() {
   }
 }
 
+async function testZip64RoundTrip() {
+  const count = 65540;
+  const payload = new Uint8Array([1, 2, 3, 4]);
+  const entries = new Array(count);
+  for (let i = 0; i < count; i++) {
+    entries[i] = { path: `x4/icon/${i}.png`, data: payload };
+  }
+  const zipBuf = await buildZip(entries, { level: 0 });
+  const view = new DataView(zipBuf.buffer, zipBuf.byteOffset, zipBuf.byteLength);
+  let hasZip64Eocd = false;
+  for (let i = zipBuf.length - 56; i >= 0; i--) {
+    if (view.getUint32(i, true) === 0x06064b50) {
+      hasZip64Eocd = true;
+      break;
+    }
+  }
+  assert.ok(hasZip64Eocd, 'ZIP64 EOCD record (0x06064b50) expected for >65535 entries');
+
+  const parsed = await readZip(zipBuf);
+  assert.equal(parsed.length, count);
+  assert.equal(parsed[0].path, 'x4/icon/0.png');
+  assert.equal(parsed[count - 1].path, `x4/icon/${count - 1}.png`);
+  assert.deepEqual(parsed[count - 1].data, payload);
+  console.log(`✓ ZIP64 build & parse round-trip (${count} entries) passed`);
+}
+
+async function testSvBangQuirksAndWebSocketEndToEnd() {
+  const { server, port, wsUrl } = await startMockWsNroServer({
+    requireAccount: false,
+    mobQuirkBang: true,
+  });
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nro-ws-test-'));
+  const outDir = path.join(tmpDir, 'res');
+  const zipFile = path.join(tmpDir, 'out.zip');
+
+  try {
+    // 1) Direct createWebSocketTransport + NroPuller against 1-byte Mob quirk under v2.4.7
+    const saved = new Map();
+    const logs = [];
+    let lastProgress = null;
+    const directMob02 = new NroPuller({
+      options: normalizeOptions({
+        host: wsUrl,
+        port,
+        version: 'Pc platform xxx|2.4.7',
+        zooms: [true, false, false, false],
+        imgSources: false,
+        imgByName: false,
+        icon: false,
+        bgItem: false,
+        effect: false,
+        mob: true,
+        mobFrom: 0,
+        mobTo: 2,
+        window: 32,
+        timeout: 800,
+        sendDelay: 1,
+      }),
+      zoom: 1,
+      part: 0,
+      parts: 1,
+      createTransport: (host, p, timeoutMs) => {
+        const target = resolveServerTarget(host, p);
+        return createWebSocketTransport(target.url, timeoutMs, globalThis.WebSocket);
+      },
+      onSave: async ({ path: p, data }) => saved.set(p, data),
+      onLog: (m) => logs.push(m),
+      onProgress: (info) => {
+        lastProgress = info;
+      },
+    });
+    await directMob02.run();
+    assert.equal(lastProgress?.failed, 0, `Expected 0 failed mobs, logs: ${logs.join('; ')}`);
+    assert.deepEqual(saved.get('Monster/x1/Data/DataMonster_0_0'), new Uint8Array([10, 20, 30, 0]));
+    assert.deepEqual(saved.get('Monster/x1/Data/DataMonster_1_0'), new Uint8Array([10, 20, 30, 1]));
+    assert.deepEqual(saved.get('Monster/x1/Data/DataMonster_2_0'), new Uint8Array([10, 20, 30, 40]));
+    assert.deepEqual(saved.get('Monster/frameHT_NEWBOSS_2'), new Uint8Array([99, 88, 77]));
+
+    // 2) Mob 94 omitting trailing frame flag byte
+    const directMob94 = new NroPuller({
+      options: normalizeOptions({
+        host: wsUrl,
+        port,
+        version: 'Pc platform xxx|2.4.7',
+        zooms: [true, false, false, false],
+        imgSources: false,
+        imgByName: false,
+        icon: false,
+        bgItem: false,
+        effect: false,
+        mob: true,
+        mobFrom: 94,
+        mobTo: 94,
+        window: 8,
+        timeout: 800,
+        sendDelay: 1,
+      }),
+      zoom: 1,
+      part: 0,
+      parts: 1,
+      createTransport: (host, p, timeoutMs) => {
+        const target = resolveServerTarget(host, p);
+        return createWebSocketTransport(target.url, timeoutMs, globalThis.WebSocket);
+      },
+      onSave: async ({ path: p, data }) => saved.set(p, data),
+      onLog: (m) => logs.push(m),
+      onProgress: (info) => {
+        lastProgress = info;
+      },
+    });
+    await directMob94.run();
+    assert.equal(lastProgress?.failed, 0, `Expected 0 failed on mob 94, logs: ${logs.join('; ')}`);
+    assert.deepEqual(saved.get('Monster/x1/Data/DataMonster_94_0'), new Uint8Array([10, 20, 30, 94]));
+    assert.deepEqual(saved.get('Monster/x1/Image/ImageMonster_94_0.png'), SAMPLE_PNG);
+    assert.equal(saved.has('Monster/frameHT_NEWBOSS_94'), false);
+
+    // 3) CLI WebSocket end-to-end with sequential=1 across x1 & x4
+    const code = await runCli(
+      [
+        '--host',
+        wsUrl,
+        '--port',
+        String(port),
+        '--mode',
+        'session',
+        '--zooms',
+        '1,4',
+        '--types',
+        'ImgSources,Icon,BgItem,Mob',
+        '--ranges',
+        'icon:0-2,bgItem:1-2,mob:94-94',
+        '--advanced',
+        'version=Pc platform xxx|2.4.7,sessions=1,reconnect=1,reconnectwait=1,window=32,timeout=800,senddelay=1,sequential=1',
+        '--out',
+        outDir,
+        '--zip',
+        zipFile,
+      ],
+      { ...process.env }
+    );
+    assert.equal(code, 0);
+    assert.deepEqual(new Uint8Array(await fs.readFile(path.join(outDir, 'x4/icon/2.png'))), SAMPLE_PNG);
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(outDir, 'Monster/x4/Image/ImageMonster_94_0.png'))),
+      SAMPLE_PNG
+    );
+    const zipEntries = await readZip(await fs.readFile(zipFile));
+    assert.ok(zipEntries.some((e) => e.path === 'Monster/x4/Data/DataMonster_94_0'));
+    console.log('✓ Direct WebSocket + SV Bang 1-byte Mob & missing-frame quirks + CLI WS E2E passed');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    server.close();
+  }
+}
+
+async function testBridgeWsToWsProxy() {
+  const { server: wsNroServer, port: wsNroPort, wsUrl } = await startMockWsNroServer({
+    requireAccount: false,
+    mobQuirkBang: true,
+  });
+  const bridgeServer = await startBridgeServer({ port: 0, quiet: true });
+  const bridgePort = bridgeServer.address().port;
+
+  try {
+    const createBridgeTransport = (host, port, timeout) =>
+      new Promise((resolve, reject) => {
+        connectRawWsClient(bridgePort, 'https://qwertrang9-max.github.io')
+          .then((ws) => {
+            const dataH = [];
+            const closeH = [];
+            const errH = [];
+            ws.onText((txt) => {
+              const m = JSON.parse(txt);
+              if (m.type === 'connected') {
+                resolve({
+                  write: (u8) => ws.sendBinary(u8),
+                  close: () => ws.close(),
+                  onData: (cb) => dataH.push(cb),
+                  onClose: (cb) => closeH.push(cb),
+                  onError: (cb) => errH.push(cb),
+                });
+              } else if (m.type === 'error') {
+                reject(new Error(m.message));
+              } else if (m.type === 'closed') {
+                closeH.forEach((cb) => cb());
+              }
+            });
+            ws.onBinary((u8) => dataH.forEach((cb) => cb(u8)));
+            ws.onClose(() => closeH.forEach((cb) => cb()));
+            ws.sendText(JSON.stringify({ type: 'connect', host, port, timeout }));
+          })
+          .catch(reject);
+      });
+
+    const saved = new Map();
+    const puller = new NroPuller({
+      options: normalizeOptions({
+        host: wsUrl,
+        port: wsNroPort,
+        version: 'Pc platform xxx|2.4.7',
+        zooms: [true, false, false, false],
+        imgSources: false,
+        imgByName: false,
+        icon: true,
+        bgItem: false,
+        effect: false,
+        mob: true,
+        iconFrom: 0,
+        iconTo: 2,
+        mobFrom: 0,
+        mobTo: 2,
+        timeout: 800,
+        sendDelay: 1,
+      }),
+      zoom: 1,
+      part: 0,
+      parts: 1,
+      createTransport: createBridgeTransport,
+      onSave: async ({ path: p, data }) => saved.set(p, data),
+    });
+
+    await puller.run();
+    assert.deepEqual(saved.get('x1/icon/2.png'), SAMPLE_PNG);
+    assert.deepEqual(saved.get('Monster/x1/Data/DataMonster_2_0'), new Uint8Array([10, 20, 30, 40]));
+    console.log('✓ WebSocket-to-WebSocket Bridge proxy E2E passed');
+  } finally {
+    bridgeServer.closeAllConnections?.();
+    bridgeServer.close();
+    wsNroServer.close();
+  }
+}
+
 async function main() {
   testProtocolPrimitives();
   testFragmentedSessionStream();
   await testZipRoundTrip();
+  await testZip64RoundTrip();
   await testCliPullAgainstMockServer();
   await testBridgeEndToEnd();
+  await testSvBangQuirksAndWebSocketEndToEnd();
+  await testBridgeWsToWsProxy();
   await testLocalAppServer();
   console.log('\nAll tests passed!');
 }

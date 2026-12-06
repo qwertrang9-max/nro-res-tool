@@ -70,6 +70,17 @@ function testProtocolPrimitives() {
   assert.notDeepEqual(rev51.subarray(0, 8), SAMPLE_PNG.subarray(0, 8));
   assert.deepEqual(normalizePngBytes(rev51), SAMPLE_PNG);
 
+  // Variant with 51-byte reversed prefix + 4-byte LE total length spliced at byte 51 pushing IEND CRC off end
+  const spliced51 = new Uint8Array(SAMPLE_PNG.length);
+  for (let i = 0; i < 51; i++) spliced51[i] = SAMPLE_PNG[50 - i];
+  const n = SAMPLE_PNG.length;
+  spliced51[51] = n & 0xff;
+  spliced51[52] = (n >>> 8) & 0xff;
+  spliced51[53] = (n >>> 16) & 0xff;
+  spliced51[54] = (n >>> 24) & 0xff;
+  spliced51.set(SAMPLE_PNG.subarray(51, n - 4), 55);
+  assert.deepEqual(normalizePngBytes(spliced51), SAMPLE_PNG);
+
   const rev8 = scramblePngReversedPrefix(SAMPLE_PNG, 8);
   assert.deepEqual(normalizePngBytes(rev8), SAMPLE_PNG);
 

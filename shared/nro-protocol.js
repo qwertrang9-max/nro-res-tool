@@ -261,6 +261,8 @@ function shortVersionLabel(version) {
 }
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const PNG_IEND_NO_CRC = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44];
+const PNG_IEND_CRC = [0xae, 0x42, 0x60, 0x82];
 const J2ME_PNG_XOR_KEY = [0xea, 0x02, 0x0c, 0x04, 0x05, 0x02, 0xf6];
 
 function hasPngSignature(buf) {
@@ -269,6 +271,25 @@ function hasPngSignature(buf) {
     if (buf[i] !== PNG_SIG[i]) return false;
   }
   return true;
+}
+
+function repairSplicedPngLength(buf, splicePos = 51) {
+  if (!buf || buf.length < splicePos + 12) return buf;
+  for (let i = 0; i < 8; i++) {
+    if (buf[buf.length - 8 + i] !== PNG_IEND_NO_CRC[i]) return buf;
+  }
+  const leLen =
+    (buf[splicePos] |
+      (buf[splicePos + 1] << 8) |
+      (buf[splicePos + 2] << 16) |
+      (buf[splicePos + 3] << 24)) >>>
+    0;
+  if (leLen !== buf.length) return buf;
+  const fixed = new Uint8Array(buf.length);
+  fixed.set(buf.subarray(0, splicePos), 0);
+  fixed.set(buf.subarray(splicePos + 4), splicePos);
+  fixed.set(PNG_IEND_CRC, buf.length - 4);
+  return fixed;
 }
 
 function tryUnreversePngPrefix(data, revLen) {
@@ -288,12 +309,12 @@ function tryUnreversePngPrefix(data, revLen) {
   if (revLen < data.length) {
     out.set(data.subarray(revLen), revLen);
   }
-  return out;
+  return repairSplicedPngLength(out, revLen);
 }
 
 /**
  * Automatically restores scrambled PNG payloads used by variant NRO servers/clients:
- *  1. Reversed leading bytes (e.g. first 51 bytes reversed in DPNRO02 / Girlkun variants, or full-buffer reversal)
+ *  1. Reversed leading bytes (e.g. first 51 bytes reversed in DPNRO02 / Girlkun variants, including 4-byte length splice, or full-buffer reversal)
  *  2. Teamobi J2ME 7-byte XOR mask ("cRBC..." header)
  */
 export function normalizePngBytes(input) {
@@ -307,7 +328,7 @@ export function normalizePngBytes(input) {
           ? new Uint8Array(input)
           : null;
   if (!data || data.length < 16) return data || input;
-  if (hasPngSignature(data)) return data;
+  if (hasPngSignature(data)) return repairSplicedPngLength(data, 51);
 
   // 1) Check reversed leading N bytes (scan first 512 bytes for reversed PNG signature 0A 1A 0A 0D 47 4E 50 89)
   const maxScan = Math.min(data.length - 8, 512);

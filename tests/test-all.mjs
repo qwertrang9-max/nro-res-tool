@@ -892,11 +892,13 @@ async function testGuestModeReversedPngAndEffectLoopAutoDetect() {
     server.close();
   }
 
-  // 2) Effect (-66) loop-byte auto-detection when server omits loop byte despite client version >= 218
+  // 2) Effect (-66) loop-byte auto-detection + duplicate ImgSources overwrite (Rms.saveRMS latest-wins)
   const { server: noLoopSrv, port: noLoopPort, wsUrl: noLoopWs } = await startMockWsNroServer({
     requireAccount: false,
     forceEffectLoopByte: false,
     reversePngPrefixLen: 51,
+    duplicateImgSourceOverwrite: true,
+    sendPreLoginHandshake: true,
   });
   try {
     const saved = new Map();
@@ -906,7 +908,7 @@ async function testGuestModeReversedPngAndEffectLoopAutoDetect() {
         port: noLoopPort,
         version: 'Pc platform xxx|2.6.7',
         zooms: [true, false, false, false],
-        imgSources: false,
+        imgSources: true,
         imgByName: false,
         icon: false,
         bgItem: false,
@@ -926,12 +928,58 @@ async function testGuestModeReversedPngAndEffectLoopAutoDetect() {
     });
     await puller.run();
     assert.equal(puller.stats.failed, 0);
+    assert.equal(puller.stats.saved, 3); // 2 unique ImgSources + 1 Effect
+    assert.deepEqual(saved.get('x1/ImgSources/panel_bg.png'), SAMPLE_PNG);
     assert.deepEqual(saved.get('x1/effect/5.png'), SAMPLE_PNG);
   } finally {
     noLoopSrv.close();
   }
 
-  console.log('✓ Guest (userAo) login, 51-byte reversed PNG unscrambling, & Effect loop-byte auto-detection passed');
+  // 3) Silent userAo server sending pre-login setClientInfo (-74 + -29 sub 2) must abort cleanly without false-positive OK
+  const { server: silentGuestSrv, port: silentGuestPort, wsUrl: silentGuestWs } =
+    await startMockWsNroServer({
+      requireAccount: true,
+      allowGuest: false,
+      silentGuest: true,
+      sendPreLoginHandshake: true,
+    });
+  try {
+    const logs = [];
+    const puller = new NroPuller({
+      options: normalizeOptions({
+        host: silentGuestWs,
+        port: silentGuestPort,
+        mode: 'guest',
+        version: 'Pc platform xxx|2.3.7',
+        zooms: [true, false, false, false],
+        imgSources: false,
+        imgByName: false,
+        icon: true,
+        iconFrom: 0,
+        iconTo: 1,
+        bgItem: false,
+        effect: false,
+        mob: false,
+        reconnect: false,
+      }),
+      zoom: 1,
+      part: 0,
+      parts: 1,
+      createTransport: (host, p, timeoutMs) =>
+        createWebSocketTransport(resolveServerTarget(host, p).url, timeoutMs, globalThis.WebSocket),
+      onSave: async () => {},
+      onLog: (m) => logs.push(m),
+    });
+    await assert.rejects(() => puller.run(), /Server không phản hồi chế độ Chơi mới/);
+    assert.equal(
+      logs.some((l) => l.includes('Đăng nhập Guest (userAo) OK')),
+      false
+    );
+  } finally {
+    silentGuestSrv.close();
+  }
+
+  console.log('✓ Guest (userAo) login, pre-login handshake filter, 51-byte reversed PNG unscrambling, & Effect loop-byte auto-detection passed');
 }
 
 async function main() {

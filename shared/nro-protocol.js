@@ -1156,6 +1156,15 @@ function bytesEqual(a, b) {
   return true;
 }
 
+function isPreLoginHandshakeMsg(msg) {
+  if (!msg) return false;
+  if (msg.command === -74) return true;
+  if (msg.command === -29 && msg.data && msg.data.length >= 1 && msg.data[0] === 2) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Worker pulling one zoom slice (part / parts) using a pluggable transport factory.
  */
@@ -1246,13 +1255,14 @@ export class NroPuller {
   }
 
   async _saveFile(path, data, category, dedup = false) {
+    let isNew = true;
     if (dedup) {
-      if (this.savedPaths.has(path)) return false;
+      isNew = !this.savedPaths.has(path);
       this.savedPaths.add(path);
     }
     const outData = path.toLowerCase().endsWith('.png') ? normalizePngBytes(data) : data;
     await this.onSave({ path, data: outData, zoom: this.zoom, category });
-    return true;
+    return isNew;
   }
 
   async _authenticateIfNeeded() {
@@ -1368,6 +1378,9 @@ export class NroPuller {
         if (gotResponse) break;
         continue;
       }
+      if (isPreLoginHandshakeMsg(msg)) {
+        continue;
+      }
       if (msg.command === -26 || msg.command === -101) {
         const text = readMessageText(msg);
         if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
@@ -1424,7 +1437,7 @@ export class NroPuller {
 
     const start1 = Date.now();
     let gotResponse = false;
-    while (Date.now() - start1 < 6000) {
+    while (Date.now() - start1 < 4500) {
       this._checkCancelled();
       if (this.session.closed) {
         if (this._nextVersion()) {
@@ -1436,6 +1449,9 @@ export class NroPuller {
       const msg = await this.session.take(200);
       if (!msg) {
         if (gotResponse) break;
+        continue;
+      }
+      if (isPreLoginHandshakeMsg(msg)) {
         continue;
       }
       if (msg.command === -29 && msg.data.length >= 3) {
@@ -1472,7 +1488,9 @@ export class NroPuller {
     }
 
     if (!gotResponse) {
-      this.onLog('Guest (userAo): server không trả tài khoản tạm, tiếp tục với phiên hiện tại...');
+      throw new PullAbortedError(
+        'Server không phản hồi chế độ Chơi mới / Guest (userAo) — hãy dùng chế độ Session hoặc đăng nhập bằng Account.'
+      );
     }
     this.session.finishUpdate();
     const start2 = Date.now();
@@ -1496,10 +1514,8 @@ export class NroPuller {
       }
     }
 
-    if (gotResponse) {
-      const shortVer = shortVersionLabel(this.version);
-      this.onLog(`Đăng nhập Guest (userAo) OK (version ${shortVer})`);
-    }
+    const shortVer = shortVersionLabel(this.version);
+    this.onLog(`Đăng nhập Guest (userAo) OK (version ${shortVer})`);
   }
 
   async _pullImgSources() {
@@ -1536,7 +1552,7 @@ export class NroPuller {
           newlySaved++;
         }
         count++;
-        this.info.text = `ImgSources: ${count} file`;
+        this.info.text = `ImgSources: ${this.savedPaths.size} file`;
         if (count % 8 === 0) this._report();
       } else if (sub === 3) {
         receivedEnd = true;
@@ -1549,8 +1565,13 @@ export class NroPuller {
         `ImgSources chưa nhận được gói kết thúc (mới nhận ${count} file)`
       );
     }
+    const uniqueSaved = this.savedPaths.size;
     this._report();
-    this.onLog(`ImgSources: ${count} file`);
+    this.onLog(
+      count > uniqueSaved
+        ? `ImgSources: ${uniqueSaved} file (${count} gói, ghi đè ${count - uniqueSaved} tên trùng)`
+        : `ImgSources: ${count} file`
+    );
   }
 
   async _pullImgByName() {

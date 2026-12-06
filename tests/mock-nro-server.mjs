@@ -49,6 +49,9 @@ export function startMockNroServer({
   validUser = 'tester',
   validPass = 'secret123',
   allowGuest = false,
+  silentGuest = false,
+  sendPreLoginHandshake = false,
+  duplicateImgSourceOverwrite = false,
   guestUser = 'user_ao_999',
   guestPass = 'a',
   reversePngPrefixLen = 0,
@@ -152,11 +155,21 @@ export function startMockNroServer({
           r.bool();
           const ver = r.utf();
           versionInt = versionNumber(ver);
+          if (sendPreLoginHandshake) {
+            sendMsg(-74, new NroWriter().byte(1).int(225).data());
+            sendMsg(
+              -29,
+              new NroWriter()
+                .byte(2)
+                .utf('MockSV:127.0.0.1:14447:0,0,0')
+                .data()
+            );
+          }
         } else if (sub === 1) {
           if (allowGuest) {
             guestCreatedCount++;
             sendMsg(-29, new NroWriter().byte(0).utf(guestUser).utf(guestPass).data());
-          } else {
+          } else if (!silentGuest) {
             sendMsg(-26, new NroWriter().utf('Server không mở đăng ký chơi mới').data());
           }
         } else if (sub === 0) {
@@ -200,6 +213,18 @@ export function startMockNroServer({
             droppedImgSourcesOnce = true;
             setTimeout(() => socket.destroy(), 10);
             return;
+          }
+          if (duplicateImgSourceOverwrite) {
+            const staleBytes = new Uint8Array([1, 2, 3, 4]);
+            sendMsg(
+              -74,
+              new NroWriter()
+                .byte(2)
+                .utf('panel_bg')
+                .int(staleBytes.length)
+                .raw(staleBytes)
+                .data()
+            );
           }
           sendMsg(
             -74,

@@ -20,6 +20,27 @@ export const SAMPLE_PNG = new Uint8Array([
   0x42, 0x60, 0x82,
 ]);
 
+export function scramblePngReversedPrefix(png = SAMPLE_PNG, prefixLen = 51) {
+  const out = new Uint8Array(png.length);
+  const rev = Math.min(png.length, prefixLen);
+  for (let i = 0; i < rev; i++) {
+    out[i] = png[rev - 1 - i];
+  }
+  if (rev < png.length) {
+    out.set(png.subarray(rev), rev);
+  }
+  return out;
+}
+
+export function scramblePngJ2meXor(png = SAMPLE_PNG) {
+  const xorKey = [0xea, 0x02, 0x0c, 0x04, 0x05, 0x02, 0xf6];
+  const out = new Uint8Array(png.length);
+  for (let i = 0; i < png.length; i++) {
+    out[i] = png[i] ^ xorKey[i % 7];
+  }
+  return out;
+}
+
 /**
  * Mock NRO Game Server implementing TeaMobi / NroResTool protocol for testing.
  */
@@ -27,6 +48,11 @@ export function startMockNroServer({
   requireAccount = false,
   validUser = 'tester',
   validPass = 'secret123',
+  allowGuest = false,
+  guestUser = 'user_ao_999',
+  guestPass = 'a',
+  reversePngPrefixLen = 0,
+  forceEffectLoopByte = null,
   dropAfterFirstIcon = false,
   mobQuirkBang = false,
   dummyImgByName = false,
@@ -36,7 +62,12 @@ export function startMockNroServer({
   let droppedOnce = false;
   let droppedBgOnce = false;
   let droppedImgSourcesOnce = false;
+  let guestCreatedCount = 0;
   const activeSockets = new Set();
+  const wirePng =
+    reversePngPrefixLen > 0
+      ? scramblePngReversedPrefix(SAMPLE_PNG, reversePngPrefixLen)
+      : SAMPLE_PNG;
 
   const server = net.createServer((socket) => {
     activeSockets.add(socket);
@@ -121,12 +152,22 @@ export function startMockNroServer({
           r.bool();
           const ver = r.utf();
           versionInt = versionNumber(ver);
+        } else if (sub === 1) {
+          if (allowGuest) {
+            guestCreatedCount++;
+            sendMsg(-29, new NroWriter().byte(0).utf(guestUser).utf(guestPass).data());
+          } else {
+            sendMsg(-26, new NroWriter().utf('Server không mở đăng ký chơi mới').data());
+          }
         } else if (sub === 0) {
           const user = r.utf();
           const pass = r.utf();
           const ver = r.utf();
+          const loginType = r.left > 0 ? r.byte() : 0;
           versionInt = versionNumber(ver);
-          if (user === validUser && pass === validPass) {
+          const normalOk = user === validUser && pass === validPass;
+          const guestOk = allowGuest && loginType === 1 && user === guestUser && pass === guestPass;
+          if (normalOk || guestOk) {
             loggedIn = true;
             sendMsg(-29, new NroWriter().byte(1).data());
           } else {
@@ -151,8 +192,8 @@ export function startMockNroServer({
             new NroWriter()
               .byte(2)
               .utf('ui/logo_test')
-              .int(SAMPLE_PNG.length)
-              .raw(SAMPLE_PNG)
+              .int(wirePng.length)
+              .raw(wirePng)
               .data()
           );
           if (dropFirstImgSourcesEnd && !droppedImgSourcesOnce) {
@@ -165,8 +206,8 @@ export function startMockNroServer({
             new NroWriter()
               .byte(2)
               .utf('panel_bg')
-              .int(SAMPLE_PNG.length)
-              .raw(SAMPLE_PNG)
+              .int(wirePng.length)
+              .raw(wirePng)
               .data()
           );
           sendMsg(-74, new NroWriter().byte(3).data());
@@ -187,8 +228,8 @@ export function startMockNroServer({
             new NroWriter()
               .utf(name)
               .byte(name === 'aura_104_0' ? 4 : 0)
-              .int(SAMPLE_PNG.length)
-              .raw(SAMPLE_PNG)
+              .int(wirePng.length)
+              .raw(wirePng)
               .data()
           );
         } else if (dummyImgByName) {
@@ -213,7 +254,7 @@ export function startMockNroServer({
         if (id >= 0 && id <= 4 && id !== 3) {
           sendMsg(
             -67,
-            new NroWriter().int(id).int(SAMPLE_PNG.length).raw(SAMPLE_PNG).data()
+            new NroWriter().int(id).int(wirePng.length).raw(wirePng).data()
           );
         }
         return;
@@ -228,7 +269,7 @@ export function startMockNroServer({
           }
           sendMsg(
             -32,
-            new NroWriter().short(id).int(SAMPLE_PNG.length).raw(SAMPLE_PNG).data()
+            new NroWriter().short(id).int(wirePng.length).raw(wirePng).data()
           );
         }
         return;
@@ -238,8 +279,10 @@ export function startMockNroServer({
         const id = msg.reader().ushort();
         if (id === 5) {
           const w = new NroWriter().short(id).int(3).raw(new Uint8Array([1, 2, 3]));
-          if (versionInt >= 218) w.byte(0);
-          w.int(SAMPLE_PNG.length).raw(SAMPLE_PNG);
+          const includeLoop =
+            forceEffectLoopByte !== null ? Boolean(forceEffectLoopByte) : versionInt >= 218;
+          if (includeLoop) w.byte(0);
+          w.int(wirePng.length).raw(wirePng);
           sendMsg(-66, w.data());
         }
         return;
@@ -258,8 +301,8 @@ export function startMockNroServer({
           w.byte(0)
             .int(mobData.length)
             .raw(mobData)
-            .int(SAMPLE_PNG.length)
-            .raw(SAMPLE_PNG);
+            .int(wirePng.length)
+            .raw(wirePng);
           if (!(mobQuirkBang && id === 94)) {
             w.byte(1).raw(frameData);
           }
@@ -310,7 +353,7 @@ export function startMockNroServer({
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
-      resolve({ server, port: addr.port });
+      resolve({ server, port: addr.port, getGuestCreatedCount: () => guestCreatedCount });
     });
   });
 }

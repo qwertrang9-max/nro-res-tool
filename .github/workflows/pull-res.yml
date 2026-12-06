@@ -13,13 +13,14 @@ on:
         default: "14445"
         type: string
       mode:
-        description: "Chế độ kéo"
+        description: "Chế độ kéo (session / account / guest userAo)"
         required: false
         default: "session"
         type: choice
         options:
           - session
           - account
+          - guest
       username:
         description: "Tài khoản (chỉ dùng khi mode = account)"
         required: false

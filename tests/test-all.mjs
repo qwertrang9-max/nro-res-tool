@@ -8,6 +8,7 @@ import { startBridgeServer } from '../bridge/nro-bridge.mjs';
 import { runCli } from '../cli/nro-res.mjs';
 import { startLocalAppServer } from '../cli/serve.mjs';
 import {
+  DEFAULT_VERSION,
   DEFAULT_VERSIONS,
   NroPuller,
   NroReader,
@@ -18,11 +19,18 @@ import {
   createWebSocketTransport,
   generateImgByNameList,
   normalizeOptions,
+  normalizePngBytes,
   resolveServerTarget,
   versionNumber,
 } from '../shared/nro-protocol.js';
 import { buildZip, buildZipParts, readZip } from '../shared/zip.js';
-import { SAMPLE_PNG, startMockNroServer, startMockWsNroServer } from './mock-nro-server.mjs';
+import {
+  SAMPLE_PNG,
+  scramblePngJ2meXor,
+  scramblePngReversedPrefix,
+  startMockNroServer,
+  startMockWsNroServer,
+} from './mock-nro-server.mjs';
 
 function testProtocolPrimitives() {
   const w = new NroWriter()
@@ -35,11 +43,16 @@ function testProtocolPrimitives() {
   assert.equal(r.byte(), 255);
   assert.equal(r.bool(), true);
   assert.equal(r.short(), -123);
+  assert.equal(r.peekInt(0), 0x12345678);
   assert.equal(r.int(), 0x12345678);
   assert.equal(r.utf(), 'Ngọc Rồng Online \0 ✓');
   assert.equal(r.left, 0);
 
   assert.equal(versionNumber('Pc platform xxx|2.4.7'), 247);
+  assert.equal(versionNumber('Pc platform xxx|2.3.7'), 237);
+  assert.equal(versionNumber('Pc platform xxx|2.3.7|custom_25102003'), 237);
+  assert.equal(versionNumber('Android|2.6.7|build_999'), 267);
+  assert.equal(versionNumber('Java|v237|meta42'), 237);
   assert.equal(versionNumber('2.7.9'), 279);
   assert.equal(cleanFileName('ui/logo:1?'), 'ui ; logo_1_');
   assert.equal(cleanFileName('CON.png'), '_CON.png');
@@ -47,7 +60,31 @@ function testProtocolPrimitives() {
   assert.equal(StorePaths.mobFrame(12), 'Monster/frameHT_NEWBOSS_12');
   assert.equal(StorePaths.mobImage(2, 12, 1), 'Monster/x2/Image/ImageMonster_12_1.png');
 
+  assert.equal(DEFAULT_VERSION, 'Pc platform xxx|2.4.7');
+  assert.ok(DEFAULT_VERSIONS.includes('Pc platform xxx|2.3.7'));
   assert.ok(DEFAULT_VERSIONS.includes('Pc platform xxx|2.6.7'));
+
+  // PNG normalization tests (clean, 51-byte reversed, 8-byte reversed, >512B full-reversed, 7-byte J2ME XOR mask, non-PNG passthrough)
+  assert.equal(normalizePngBytes(SAMPLE_PNG), SAMPLE_PNG);
+  const rev51 = scramblePngReversedPrefix(SAMPLE_PNG, 51);
+  assert.notDeepEqual(rev51.subarray(0, 8), SAMPLE_PNG.subarray(0, 8));
+  assert.deepEqual(normalizePngBytes(rev51), SAMPLE_PNG);
+
+  const rev8 = scramblePngReversedPrefix(SAMPLE_PNG, 8);
+  assert.deepEqual(normalizePngBytes(rev8), SAMPLE_PNG);
+
+  const largePng = new Uint8Array(700);
+  largePng.set(SAMPLE_PNG, 0);
+  const fullRevLarge = scramblePngReversedPrefix(largePng, largePng.length);
+  assert.deepEqual(normalizePngBytes(fullRevLarge), largePng);
+
+  const j2meXor = scramblePngJ2meXor(SAMPLE_PNG);
+  assert.equal(String.fromCharCode(j2meXor[0], j2meXor[1], j2meXor[2], j2meXor[3]), 'cRBC');
+  assert.deepEqual(normalizePngBytes(j2meXor), SAMPLE_PNG);
+
+  const rawBinary = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170]);
+  assert.deepEqual(normalizePngBytes(rawBinary), rawBinary);
+
   const names = generateImgByNameList(['z_custom', 'mount_0'], true);
   assert.ok(names.includes('mount_0_0'));
   assert.ok(names.includes('mount_100'));
@@ -86,12 +123,19 @@ function testProtocolPrimitives() {
   const wsOpts = normalizeOptions({ host: 'game.nrobang.xyz', port: 14445 });
   assert.equal(wsOpts.sendDelay, 22);
   assert.equal(wsOpts.sequentialZooms, true);
+  assert.equal(wsOpts.version, DEFAULT_VERSION);
+  assert.equal(wsOpts.mode, 'session');
+
+  const guestOpts = normalizeOptions({ host: '127.0.0.1', port: 14447, mode: 'guest' });
+  assert.equal(guestOpts.mode, 'guest');
+  assert.equal(guestOpts.byGuest, true);
+  assert.equal(guestOpts.byAccount, false);
 
   const tcpOpts = normalizeOptions({ host: '127.0.0.1', port: 14445 });
   assert.equal(tcpOpts.sendDelay, 0);
   assert.equal(tcpOpts.sequentialZooms, false);
 
-  console.log('✓ Protocol primitives, aliases, & WS options passed');
+  console.log('✓ Protocol primitives, PNG unscrambling, multi-pipe versionNumber, & Guest options passed');
 }
 
 function testFragmentedSessionStream() {
@@ -765,6 +809,131 @@ async function testResilienceRecoveryAndSentinelFilter() {
   }
 }
 
+async function testGuestModeReversedPngAndEffectLoopAutoDetect() {
+  // 1) Guest (userAo) CLI E2E + 51-byte reversed PNG payloads + reconnect credential reuse + multi-pipe 2.3.7 version
+  const { server, port, getGuestCreatedCount } = await startMockNroServer({
+    requireAccount: true,
+    allowGuest: true,
+    guestUser: 'user_ao_777',
+    guestPass: '',
+    reversePngPrefixLen: 51,
+    forceEffectLoopByte: true,
+    dropAfterFirstIcon: true,
+  });
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nro-guest-test-'));
+  const outDir = path.join(tmpDir, 'res');
+  const summaryFile = path.join(tmpDir, 'summary.md');
+
+  try {
+    const code = await runCli(
+      [
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(port),
+        '--mode',
+        'guest',
+        '--zooms',
+        '1',
+        '--types',
+        'ImgSources,ImgByName,Icon,BgItem,Effect,Mob',
+        '--ranges',
+        'icon:0-2,bgItem:1-2,effect:5-5,mob:2-2',
+        '--img-names',
+        'mount_0_0',
+        '--advanced',
+        'version=Pc platform xxx|2.3.7|build_25102003,sessions=1,reconnect=1,reconnectwait=1,window=8,timeout=600',
+        '--out',
+        outDir,
+        '--summary',
+        summaryFile,
+      ],
+      { ...process.env }
+    );
+    assert.equal(code, 0);
+    // Guest account should only be created once and cached across the auto-reconnect!
+    assert.equal(getGuestCreatedCount(), 1);
+
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(outDir, 'x1/ImgSources/ui ; logo_test.png'))),
+      SAMPLE_PNG
+    );
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(outDir, 'x1/ImgByName/mount_0_0_0.png'))),
+      SAMPLE_PNG
+    );
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(outDir, 'x1/icon/2.png'))),
+      SAMPLE_PNG
+    );
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(outDir, 'x1/bgItem/2.png'))),
+      SAMPLE_PNG
+    );
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(outDir, 'x1/effect/5.png'))),
+      SAMPLE_PNG
+    );
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(outDir, 'Monster/x1/Image/ImageMonster_2_0.png'))),
+      SAMPLE_PNG
+    );
+    // Non-PNG monster data must remain untouched
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(outDir, 'Monster/x1/Data/DataMonster_2_0'))),
+      new Uint8Array([10, 20, 30, 40])
+    );
+
+    const summary = await fs.readFile(summaryFile, 'utf8');
+    assert.ok(summary.includes('Guest (userAo)'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    server.close();
+  }
+
+  // 2) Effect (-66) loop-byte auto-detection when server omits loop byte despite client version >= 218
+  const { server: noLoopSrv, port: noLoopPort, wsUrl: noLoopWs } = await startMockWsNroServer({
+    requireAccount: false,
+    forceEffectLoopByte: false,
+    reversePngPrefixLen: 51,
+  });
+  try {
+    const saved = new Map();
+    const puller = new NroPuller({
+      options: normalizeOptions({
+        host: noLoopWs,
+        port: noLoopPort,
+        version: 'Pc platform xxx|2.6.7',
+        zooms: [true, false, false, false],
+        imgSources: false,
+        imgByName: false,
+        icon: false,
+        bgItem: false,
+        effect: true,
+        effectFrom: 5,
+        effectTo: 5,
+        mob: false,
+        timeout: 600,
+        sendDelay: 1,
+      }),
+      zoom: 1,
+      part: 0,
+      parts: 1,
+      createTransport: (host, p, timeoutMs) =>
+        createWebSocketTransport(resolveServerTarget(host, p).url, timeoutMs, globalThis.WebSocket),
+      onSave: async ({ path: p, data }) => saved.set(p, data),
+    });
+    await puller.run();
+    assert.equal(puller.stats.failed, 0);
+    assert.deepEqual(saved.get('x1/effect/5.png'), SAMPLE_PNG);
+  } finally {
+    noLoopSrv.close();
+  }
+
+  console.log('✓ Guest (userAo) login, 51-byte reversed PNG unscrambling, & Effect loop-byte auto-detection passed');
+}
+
 async function main() {
   testProtocolPrimitives();
   testFragmentedSessionStream();
@@ -775,6 +944,7 @@ async function main() {
   await testSvBangQuirksAndWebSocketEndToEnd();
   await testBridgeWsToWsProxy();
   await testResilienceRecoveryAndSentinelFilter();
+  await testGuestModeReversedPngAndEffectLoopAutoDetect();
   await testLocalAppServer();
   console.log('\nAll tests passed!');
 }

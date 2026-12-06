@@ -1,5 +1,6 @@
 import {
   ConnectionLostError,
+  DEFAULT_VERSION,
   DEFAULT_VERSIONS,
   NroPuller,
   PullAbortedError,
@@ -7,6 +8,7 @@ import {
   createWebSocketTransport,
   formatHex,
   normalizeOptions,
+  normalizePngBytes,
   resolveServerTarget,
 } from './shared/nro-protocol.js';
 import { buildZipParts, readZip } from './shared/zip.js';
@@ -259,6 +261,10 @@ function syncPresetAndTargetHints({ applyWsDefaults = false } = {}) {
     if (!$('chkSequentialZooms').checked) {
       $('chkSequentialZooms').checked = true;
     }
+  } else if (applyWsDefaults && host.length > 0 && target.kind === 'tcp' && state.runner === 'ws') {
+    const fallbackRunner =
+      location.hostname === '127.0.0.1' || location.hostname === 'localhost' ? 'bridge' : 'actions';
+    setRunnerMode(fallbackRunner);
   }
   state.lastTargetKind = target.kind;
   return target;
@@ -370,9 +376,15 @@ function loadSettings() {
   } catch {
     // ignore corrupt saved state
   }
-  syncPresetAndTargetHints({ applyWsDefaults: migrateWsDefaults });
+  const initialTarget = syncPresetAndTargetHints({ applyWsDefaults: migrateWsDefaults });
   if (savedRunner) {
-    setRunnerMode(savedRunner);
+    if (savedRunner === 'ws' && initialTarget.kind === 'tcp' && $('txtHost').value.trim().length > 0) {
+      setRunnerMode(
+        location.hostname === '127.0.0.1' || location.hostname === 'localhost' ? 'bridge' : 'actions'
+      );
+    } else {
+      setRunnerMode(savedRunner);
+    }
   }
   updateAccountFieldState();
   updateActionsLink();
@@ -395,7 +407,8 @@ function buildOptions() {
     $('numPort').focus();
     return null;
   }
-  const byAccount = $('cboMode').value === 'account';
+  const mode = $('cboMode').value;
+  const byAccount = mode === 'account';
   const user = $('txtUser').value.trim();
   const pass = $('txtPass').value;
   if (byAccount && (!user || !pass)) {
@@ -449,10 +462,11 @@ function buildOptions() {
   return normalizeOptions({
     host,
     port,
+    mode,
     byAccount,
     user,
     pass,
-    version: $('txtVersion').value.trim() || DEFAULT_VERSIONS[0],
+    version: $('txtVersion').value.trim() || DEFAULT_VERSION,
     zooms,
     imgSources,
     imgByName,
@@ -957,7 +971,7 @@ function buildWorkflowInputs(options) {
   return {
     host: options.host,
     port: String(options.port),
-    mode: options.byAccount ? 'account' : 'session',
+    mode: options.byAccount ? 'account' : options.byGuest ? 'guest' : 'session',
     username: options.byAccount ? options.user : '',
     password: options.byAccount ? options.pass : '',
     zooms: zooms.join(','),
@@ -1193,6 +1207,9 @@ function normalizeVaultPath(rawPath) {
 }
 
 function classifyEntry(path, data) {
+  if (path.toLowerCase().endsWith('.png')) {
+    data = normalizePngBytes(data);
+  }
   const parts = path.split('/');
   const name = parts[parts.length - 1] || path;
   let zoom = 'root';

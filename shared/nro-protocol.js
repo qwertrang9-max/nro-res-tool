@@ -3,8 +3,11 @@
  * Ported faithfully from NroResTool.Core (Writer, Reader, Session, Puller, Store).
  */
 
+export const DEFAULT_VERSION = 'Pc platform xxx|2.4.7';
+
 export const DEFAULT_VERSIONS = [
-  'Pc platform xxx|2.4.7',
+  'Pc platform xxx|2.3.7',
+  DEFAULT_VERSION,
   'Pc platform xxx|2.5.1',
   'Pc platform xxx|2.6.1',
   'Pc platform xxx|2.6.7',
@@ -216,20 +219,141 @@ export function toSByte(value) {
 }
 
 export function versionNumber(version) {
-  let text = String(version ?? '').trim();
-  const pipeIdx = text.lastIndexOf('|');
-  if (pipeIdx >= 0) {
-    text = text.slice(pipeIdx + 1);
+  const raw = String(version ?? '').trim();
+  if (!raw) return 0;
+  const parts = raw.split('|').map((s) => s.trim());
+  const startIdx = parts.length > 1 ? 1 : 0;
+
+  for (let i = startIdx; i < parts.length; i++) {
+    const dotted = parts[i].match(/(\d+(?:\.\d+)+)/);
+    if (dotted) {
+      const parsed = Number.parseInt(dotted[1].replace(/\./g, ''), 10);
+      if (Number.isFinite(parsed)) return parsed;
+    }
   }
+  for (let i = startIdx; i < parts.length; i++) {
+    const plainVer = parts[i].match(/^v?(\d{3,4})$/i);
+    if (plainVer) {
+      const parsed = Number.parseInt(plainVer[1], 10);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+
+  const fallback = parts[startIdx] ?? parts[0] ?? '';
   let digits = '';
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
+  for (let i = 0; i < fallback.length; i++) {
+    const c = fallback.charCodeAt(i);
     if (c >= 48 && c <= 57) {
-      digits += text[i];
+      digits += fallback[i];
     }
   }
   const parsed = Number.parseInt(digits, 10);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function shortVersionLabel(version) {
+  const parts = String(version ?? '')
+    .split('|')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length >= 2) return parts[1];
+  return parts[0] || String(version ?? '');
+}
+
+const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const J2ME_PNG_XOR_KEY = [0xea, 0x02, 0x0c, 0x04, 0x05, 0x02, 0xf6];
+
+function hasPngSignature(buf) {
+  if (!buf || buf.length < 8) return false;
+  for (let i = 0; i < 8; i++) {
+    if (buf[i] !== PNG_SIG[i]) return false;
+  }
+  return true;
+}
+
+function tryUnreversePngPrefix(data, revLen) {
+  if (revLen < 8 || revLen > data.length || data.length < 16) return null;
+  const at = (pos) => (pos < revLen ? data[revLen - 1 - pos] : data[pos]);
+  for (let i = 0; i < 8; i++) {
+    if (at(i) !== PNG_SIG[i]) return null;
+  }
+  // Verify PNG IHDR chunk tag at bytes 12..15 ('I', 'H', 'D', 'R')
+  if (at(12) !== 0x49 || at(13) !== 0x48 || at(14) !== 0x44 || at(15) !== 0x52) {
+    return null;
+  }
+  const out = new Uint8Array(data.length);
+  for (let i = 0; i < revLen; i++) {
+    out[i] = data[revLen - 1 - i];
+  }
+  if (revLen < data.length) {
+    out.set(data.subarray(revLen), revLen);
+  }
+  return out;
+}
+
+/**
+ * Automatically restores scrambled PNG payloads used by variant NRO servers/clients:
+ *  1. Reversed leading bytes (e.g. first 51 bytes reversed in DPNRO02 / Girlkun variants, or full-buffer reversal)
+ *  2. Teamobi J2ME 7-byte XOR mask ("cRBC..." header)
+ */
+export function normalizePngBytes(input) {
+  if (!input) return input;
+  const data =
+    input instanceof Uint8Array
+      ? input
+      : ArrayBuffer.isView(input)
+        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : input instanceof ArrayBuffer
+          ? new Uint8Array(input)
+          : null;
+  if (!data || data.length < 16) return data || input;
+  if (hasPngSignature(data)) return data;
+
+  // 1) Check reversed leading N bytes (scan first 512 bytes for reversed PNG signature 0A 1A 0A 0D 47 4E 50 89)
+  const maxScan = Math.min(data.length - 8, 512);
+  for (let idx = 0; idx <= maxScan; idx++) {
+    if (
+      data[idx] === 0x0a &&
+      data[idx + 1] === 0x1a &&
+      data[idx + 2] === 0x0a &&
+      data[idx + 3] === 0x0d &&
+      data[idx + 4] === 0x47 &&
+      data[idx + 5] === 0x4e &&
+      data[idx + 6] === 0x50 &&
+      data[idx + 7] === 0x89
+    ) {
+      const restored = tryUnreversePngPrefix(data, idx + 8);
+      if (restored) return restored;
+    }
+  }
+  if (data.length - 8 > maxScan) {
+    const restoredFull = tryUnreversePngPrefix(data, data.length);
+    if (restoredFull) return restoredFull;
+  }
+
+  // 2) Check Teamobi J2ME 7-byte XOR mask
+  let matchesXor = true;
+  for (let i = 0; i < 8; i++) {
+    if ((data[i] ^ J2ME_PNG_XOR_KEY[i % 7]) !== PNG_SIG[i]) {
+      matchesXor = false;
+      break;
+    }
+  }
+  if (
+    matchesXor &&
+    (data[12] ^ J2ME_PNG_XOR_KEY[12 % 7]) === 0x49 &&
+    (data[13] ^ J2ME_PNG_XOR_KEY[13 % 7]) === 0x48 &&
+    (data[14] ^ J2ME_PNG_XOR_KEY[14 % 7]) === 0x44 &&
+    (data[15] ^ J2ME_PNG_XOR_KEY[15 % 7]) === 0x52
+  ) {
+    const out = new Uint8Array(data.length);
+    for (let i = 0; i < data.length; i++) {
+      out[i] = data[i] ^ J2ME_PNG_XOR_KEY[i % 7];
+    }
+    return out;
+  }
+
+  return data;
 }
 
 export function formatHex(data, limit = 32) {
@@ -386,6 +510,17 @@ export class NroReader {
     const b2 = this.byte();
     const b3 = this.byte();
     return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+  }
+
+  peekInt(offset = 0) {
+    const idx = this.pos + offset;
+    if (idx < 0 || idx + 4 > this.data.length) return -1;
+    return (
+      (this.data[idx] << 24) |
+      (this.data[idx + 1] << 16) |
+      (this.data[idx + 2] << 8) |
+      this.data[idx + 3]
+    );
   }
 
   bytes(count) {
@@ -800,13 +935,21 @@ export class NroSession {
     this.send(-29, w.data());
   }
 
-  login(user, pass, version) {
+  login(user, pass, version, type = 0) {
     const w = new NroWriter()
       .byte(0)
       .utf(user)
       .utf(pass)
       .utf(version)
-      .byte(0);
+      .byte(type);
+    this.send(-29, w.data());
+  }
+
+  loginGuest(user = '') {
+    const w = new NroWriter()
+      .byte(1)
+      .utf(user)
+      .utf('a');
     this.send(-29, w.data());
   }
 
@@ -943,6 +1086,13 @@ export function normalizeOptions(input = {}) {
   const host = String(input.host ?? '127.0.0.1').trim();
   const port = Number.parseInt(input.port ?? 14445, 10) || 14445;
   const target = resolveServerTarget(host, port);
+  const rawMode = String(input.mode ?? '').trim().toLowerCase();
+  const mode =
+    rawMode === 'guest' || rawMode === 'userao' || Boolean(input.byGuest)
+      ? 'guest'
+      : rawMode === 'account' || Boolean(input.byAccount)
+        ? 'account'
+        : 'session';
   const rawSendDelay = input.sendDelay ?? input.sendDelayMs;
   const sendDelay =
     rawSendDelay !== undefined && rawSendDelay !== '' && rawSendDelay !== null
@@ -958,10 +1108,12 @@ export function normalizeOptions(input = {}) {
   return {
     host,
     port,
-    byAccount: Boolean(input.byAccount),
+    mode,
+    byAccount: mode === 'account',
+    byGuest: mode === 'guest',
     user: String(input.user ?? '').trim(),
     pass: String(input.pass ?? ''),
-    version: String(input.version ?? DEFAULT_VERSIONS[0]).trim() || DEFAULT_VERSIONS[0],
+    version: String(input.version ?? DEFAULT_VERSION).trim() || DEFAULT_VERSION,
     zooms: Array.isArray(input.zooms) && input.zooms.length === 4
       ? input.zooms.map(Boolean)
       : [true, true, true, true],
@@ -1044,6 +1196,11 @@ export class NroPuller {
     this.doneIdsByLabel = new Map();
     this.savedPaths = new Set();
     this._stageCanary = null;
+    this._guestCreds = null;
+  }
+
+  _isAuthenticated() {
+    return Boolean(this.options.byAccount || this.options.byGuest);
   }
 
   _checkCancelled() {
@@ -1093,8 +1250,17 @@ export class NroPuller {
       if (this.savedPaths.has(path)) return false;
       this.savedPaths.add(path);
     }
-    await this.onSave({ path, data, zoom: this.zoom, category });
+    const outData = path.toLowerCase().endsWith('.png') ? normalizePngBytes(data) : data;
+    await this.onSave({ path, data: outData, zoom: this.zoom, category });
     return true;
+  }
+
+  async _authenticateIfNeeded() {
+    if (this.options.byAccount) {
+      await this._login();
+    } else if (this.options.byGuest) {
+      await this._loginGuest();
+    }
   }
 
   async run() {
@@ -1108,9 +1274,7 @@ export class NroPuller {
         try {
           session = await this._open();
           this.session = session;
-          if (this.options.byAccount) {
-            await this._login();
-          }
+          await this._authenticateIfNeeded();
           if (this.options.imgSources && this.part === 0 && !this.doneImgSources) {
             await this._pullImgSources();
             this.doneImgSources = true;
@@ -1186,10 +1350,11 @@ export class NroPuller {
     return true;
   }
 
-  async _login() {
-    this.info.text = `Đăng nhập ${this.options.user}...`;
+  async _performLogin(user, pass, loginType = 0) {
+    const modeTag = loginType === 1 ? `Guest ${user}` : user;
+    this.info.text = `Đăng nhập ${modeTag}...`;
     this._report();
-    this.session.login(this.options.user, this.options.pass, this.version);
+    this.session.login(user, pass, this.version, loginType);
 
     const start1 = Date.now();
     let gotResponse = false;
@@ -1206,7 +1371,7 @@ export class NroPuller {
       if (msg.command === -26 || msg.command === -101) {
         const text = readMessageText(msg);
         if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
-          const shortVer = this.version.slice(this.version.indexOf('|') + 1);
+          const shortVer = shortVersionLabel(this.version);
           throw new ConnectionLostError(`Server yêu cầu version mới hơn, thử ${shortVer}`);
         }
         throw new PullAbortedError(`Đăng nhập thất bại: ${text}`);
@@ -1223,7 +1388,7 @@ export class NroPuller {
       this._checkCancelled();
       if (this.session.closed) {
         if (this._nextVersion()) {
-          const shortVer = this.version.slice(this.version.indexOf('|') + 1);
+          const shortVer = shortVersionLabel(this.version);
           throw new ConnectionLostError(`Server từ chối version cũ, thử ${shortVer}`);
         }
         throw new ConnectionLostError('Server đóng kết nối sau khi đăng nhập');
@@ -1232,15 +1397,109 @@ export class NroPuller {
       if (msg && (msg.command === -26 || msg.command === -101)) {
         const text = readMessageText(msg);
         if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
-          const shortVer = this.version.slice(this.version.indexOf('|') + 1);
+          const shortVer = shortVersionLabel(this.version);
           throw new ConnectionLostError(`Server yêu cầu version mới hơn, thử ${shortVer}`);
         }
         throw new PullAbortedError(`Đăng nhập thất bại: ${text}`);
       }
     }
 
-    const shortVer = this.version.slice(this.version.indexOf('|') + 1);
-    this.onLog(`Đăng nhập OK: ${this.options.user} (version ${shortVer})`);
+    const shortVer = shortVersionLabel(this.version);
+    this.onLog(`Đăng nhập OK: ${modeTag} (version ${shortVer})`);
+  }
+
+  async _login() {
+    await this._performLogin(this.options.user, this.options.pass, 0);
+  }
+
+  async _loginGuest() {
+    if (this._guestCreds) {
+      await this._performLogin(this._guestCreds.user, this._guestCreds.pass, 1);
+      return;
+    }
+
+    this.info.text = 'Đăng nhập Guest (userAo)...';
+    this._report();
+    this.session.loginGuest(this.options.user || '');
+
+    const start1 = Date.now();
+    let gotResponse = false;
+    while (Date.now() - start1 < 6000) {
+      this._checkCancelled();
+      if (this.session.closed) {
+        if (this._nextVersion()) {
+          const shortVer = shortVersionLabel(this.version);
+          throw new ConnectionLostError(`Server từ chối version cũ khi tạo Guest, thử ${shortVer}`);
+        }
+        throw new ConnectionLostError('Server đóng kết nối khi tạo tài khoản Guest (userAo)');
+      }
+      const msg = await this.session.take(200);
+      if (!msg) {
+        if (gotResponse) break;
+        continue;
+      }
+      if (msg.command === -29 && msg.data.length >= 3) {
+        let creds = null;
+        try {
+          const r = msg.reader();
+          const sub = r.byte();
+          if ((sub === 0 || sub === 1) && r.left >= 2) {
+            const genUser = r.utf();
+            const genPass = r.left >= 2 ? r.utf() : '';
+            if (genUser) {
+              creds = { user: genUser, pass: genPass };
+            }
+          }
+        } catch {
+          creds = null;
+        }
+        if (creds) {
+          this._guestCreds = creds;
+          this.onLog(`Guest (userAo): nhận tài khoản tạm "${creds.user}"`);
+          await this._performLogin(creds.user, creds.pass, 1);
+          return;
+        }
+      }
+      if (msg.command === -26 || msg.command === -101) {
+        const text = readMessageText(msg);
+        if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
+          const shortVer = shortVersionLabel(this.version);
+          throw new ConnectionLostError(`Server yêu cầu version mới hơn, thử ${shortVer}`);
+        }
+        throw new PullAbortedError(`Chơi mới (userAo) thất bại: ${text}`);
+      }
+      gotResponse = true;
+    }
+
+    if (!gotResponse) {
+      this.onLog('Guest (userAo): server không trả tài khoản tạm, tiếp tục với phiên hiện tại...');
+    }
+    this.session.finishUpdate();
+    const start2 = Date.now();
+    while (Date.now() - start2 < 1000) {
+      this._checkCancelled();
+      if (this.session.closed) {
+        if (this._nextVersion()) {
+          const shortVer = shortVersionLabel(this.version);
+          throw new ConnectionLostError(`Server từ chối version cũ, thử ${shortVer}`);
+        }
+        throw new ConnectionLostError('Server đóng kết nối sau khi gửi userAo');
+      }
+      const msg = await this.session.take(100);
+      if (msg && (msg.command === -26 || msg.command === -101)) {
+        const text = readMessageText(msg);
+        if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
+          const shortVer = shortVersionLabel(this.version);
+          throw new ConnectionLostError(`Server yêu cầu version mới hơn, thử ${shortVer}`);
+        }
+        throw new PullAbortedError(`Chơi mới (userAo) thất bại: ${text}`);
+      }
+    }
+
+    if (gotResponse) {
+      const shortVer = shortVersionLabel(this.version);
+      this.onLog(`Đăng nhập Guest (userAo) OK (version ${shortVer})`);
+    }
   }
 
   async _pullImgSources() {
@@ -1310,7 +1569,7 @@ export class NroPuller {
       66,
       probePayloads,
       66,
-      this.options.byAccount ? 6000 : this.isWsTarget ? 4500 : 2500,
+      this._isAuthenticated() ? 6000 : this.isWsTarget ? 4500 : 2500,
       (msg) => {
         try {
           const r = msg.reader();
@@ -1451,10 +1710,10 @@ export class NroPuller {
       -67,
       samplePayloads(ids, (id) => new NroWriter().int(id).data()),
       -67,
-      this.options.byAccount ? 6000 : this.isWsTarget ? 3500 : 2500
+      this._isAuthenticated() ? 6000 : this.isWsTarget ? 3500 : 2500
     );
     if (!probeMsg) {
-      this.onLog('icon: server không trả dữ liệu (cần chế độ Account?)');
+      this.onLog('icon: server không trả dữ liệu (cần chế độ Account / Guest?)');
       this.stats.missing += ids.length;
       this._report();
       return;
@@ -1503,10 +1762,10 @@ export class NroPuller {
       -32,
       samplePayloads(ids, (id) => new NroWriter().short(id).data()),
       -32,
-      this.options.byAccount ? 6000 : this.isWsTarget ? 4500 : 2500
+      this._isAuthenticated() ? 6000 : this.isWsTarget ? 4500 : 2500
     );
     if (!probeMsg) {
-      this.onLog('bgItem: server không trả dữ liệu (cần chế độ Account?)');
+      this.onLog('bgItem: server không trả dữ liệu (cần chế độ Account / Guest?)');
       this.stats.missing += ids.length;
       this._report();
       return;
@@ -1559,10 +1818,10 @@ export class NroPuller {
       -66,
       samplePayloads(ids, (id) => new NroWriter().short(id).data()),
       -66,
-      this.options.byAccount ? 6000 : this.isWsTarget ? 3500 : 2500
+      this._isAuthenticated() ? 6000 : this.isWsTarget ? 3500 : 2500
     );
     if (!probeMsg) {
-      this.onLog('effect: server không trả dữ liệu (cần chế độ Account?)');
+      this.onLog('effect: server không trả dữ liệu (cần chế độ Account / Guest?)');
       this.stats.missing += ids.length;
       this._report();
       return;
@@ -1586,7 +1845,13 @@ export class NroPuller {
         const r = msg.reader();
         const id2 = r.ushort();
         r.bytes(r.int()); // skip effect metadata bytes
-        if (this.versionInt >= 218 && r.left >= 5) {
+        const len0 = r.peekInt(0);
+        const len1 = r.peekInt(1);
+        if (r.left >= 4 && len0 >= 0 && 4 + len0 === r.left) {
+          // Exact match without loop/type byte
+        } else if (r.left >= 5 && len1 >= 0 && 5 + len1 === r.left) {
+          r.byte();
+        } else if (this.versionInt >= 218 && r.left >= 5) {
           r.byte();
         }
         const data = r.bytes(r.int());
@@ -1633,7 +1898,7 @@ export class NroPuller {
 
     let mobUseShort = this.versionInt >= 244;
     const probeId = ids.find((x) => x > 0) ?? ids[0];
-    const probeTimeout = this.options.byAccount ? 10000 : this.isWsTarget ? 4500 : 2500;
+    const probeTimeout = this._isAuthenticated() ? 10000 : this.isWsTarget ? 4500 : 2500;
     const encodeMobId = (id, useShort) =>
       useShort ? new NroWriter().short(id).data() : new NroWriter().byte(id).data();
 
@@ -1969,9 +2234,7 @@ export class NroPuller {
           }
           await this._sleep(cooldownSec * 1000);
           this.session = await this._open();
-          if (this.options.byAccount) {
-            await this._login();
-          }
+          await this._authenticateIfNeeded();
           lastSendAt = 0;
           lastProgressAt = Date.now();
           continue;

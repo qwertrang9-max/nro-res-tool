@@ -9,7 +9,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  DEFAULT_VERSIONS,
+  DEFAULT_VERSION,
   NroPuller,
   PullCancelledError,
   createWebSocketTransport,
@@ -226,7 +226,7 @@ Cách dùng:
 Tuỳ chọn:
   --host <ip|wss://url>  IP, domain hoặc URL wss:// server NRO (VD: wss://nrobang.xyz/game-ws)
   --port <port>          Port server (mặc định: 14445, wss dùng 443)
-  --mode <session|account> Chế độ kết nối (mặc định: session)
+  --mode <session|account|guest> Chế độ kết nối (mặc định: session)
   --user <username>      Tài khoản (khi mode=account)
   --pass <password>      Mật khẩu (ưu tiên dùng biến môi trường NRO_PASS)
   --zooms <1,2,3,4>      Các zoom cần kéo (mặc định: 1,2,3,4)
@@ -260,13 +260,17 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     }
   }
 
+  const rawMode = String(args.mode ?? env.NRO_MODE ?? 'session')
+    .trim()
+    .toLowerCase();
   const raw = {
     host: args.host ?? env.NRO_HOST ?? '',
     port: args.port ?? env.NRO_PORT ?? 14445,
-    byAccount: (args.mode ?? env.NRO_MODE ?? 'session').toLowerCase() === 'account',
+    mode: rawMode,
+    byAccount: rawMode === 'account',
     user: args.user ?? (eventInputs.username || env.NRO_USER) ?? '',
     pass: args.pass ?? (eventInputs.password || env.NRO_PASS) ?? '',
-    version: args.version ?? env.NRO_VERSION ?? DEFAULT_VERSIONS[0],
+    version: args.version ?? env.NRO_VERSION ?? DEFAULT_VERSION,
   };
 
   raw.zooms = parseZooms(args.zooms ?? env.NRO_ZOOMS ?? '1,2,3,4');
@@ -343,10 +347,14 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     ? `${target.url}${target.aliasFrom ? ` (tự chuyển từ ${target.aliasFrom})` : ''} [WebSocket]`
     : `${target.host}:${target.port} [TCP]`;
 
+  const modeLabel = options.byAccount
+    ? `Account (${options.user})`
+    : options.byGuest
+      ? 'Guest (userAo)'
+      : 'Session';
+
   console.log(
-    `[NroResTool] Server: ${serverLabel} | Mode: ${
-      options.byAccount ? `Account (${options.user})` : 'Session'
-    } | Version: ${options.version} | Sessions/zoom: ${options.sessions} | Delay: ${options.sendDelay}ms | Zoom mode: ${options.sequentialZooms ? 'tuần tự' : 'song song'}`
+    `[NroResTool] Server: ${serverLabel} | Mode: ${modeLabel} | Version: ${options.version} | Sessions/zoom: ${options.sessions} | Delay: ${options.sendDelay}ms | Zoom mode: ${options.sequentialZooms ? 'tuần tự' : 'song song'}`
   );
 
   for (let z = 1; z <= 4; z++) {
@@ -468,7 +476,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       '## Kết quả Kéo Res NRO',
       '',
       `- **Server:** \`${options.host}:${options.port}\``,
-      `- **Chế độ:** \`${options.byAccount ? 'Account' : 'Session'}\``,
+      `- **Chế độ:** \`${options.byAccount ? 'Account' : options.byGuest ? 'Guest (userAo)' : 'Session'}\``,
       `- **Version:** \`${options.version}\``,
       `- **Thời gian chạy:** \`${elapsedSec}s\``,
       `- **Tổng cộng:** **${totalSaved}** file đã lưu, **${totalMissing}** thiếu, **${totalFailed}** lỗi`,

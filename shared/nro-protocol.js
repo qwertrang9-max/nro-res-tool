@@ -953,6 +953,15 @@ export class NroSession {
     this.send(-29, w.data());
   }
 
+  createChar(name, gender = 0, hair = 64) {
+    const w = new NroWriter()
+      .byte(2)
+      .utf(name)
+      .byte(gender)
+      .byte(hair);
+    this.send(-28, w.data());
+  }
+
   finishUpdate() {
     this.send(-38, null);
   }
@@ -1103,7 +1112,7 @@ export function normalizeOptions(input = {}) {
   const sequentialZooms =
     input.sequentialZooms !== undefined && input.sequentialZooms !== ''
       ? Boolean(input.sequentialZooms)
-      : target.kind === 'ws';
+      : target.kind === 'ws' || mode === 'account';
 
   return {
     host,
@@ -1143,6 +1152,7 @@ export function normalizeOptions(input = {}) {
     reconnect: input.reconnect !== false,
     maxReconnect: Math.max(0, Number.parseInt(input.maxReconnect ?? 15, 10) || 0),
     reconnectWait: Math.max(1, Number.parseInt(input.reconnectWait ?? 8, 10) || 8),
+    autoCreateChar: input.autoCreateChar !== false,
   };
 }
 
@@ -1163,6 +1173,33 @@ function isPreLoginHandshakeMsg(msg) {
     return true;
   }
   return false;
+}
+
+function parseLoginCooldownSeconds(text) {
+  const s = String(text ?? '');
+  if (
+    !/vui lòng\s*(?:chờ|đợi)|(?:chờ|đợi)\s*\d+\s*(?:s|giây)\b|vừa thoát|đang.*đăng xuất/i.test(s)
+  ) {
+    return 0;
+  }
+  const m = s.match(/(\d+)\s*(?:s|giây)?/i);
+  const parsed = m ? Number.parseInt(m[1], 10) : 10;
+  return Math.min(Math.max(Number.isFinite(parsed) ? parsed : 10, 2), 45);
+}
+
+function buildCandidateCharNames(user) {
+  let base = String(user ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  if (/^(admin|adm|gm)/.test(base)) {
+    base = `nv${base}`;
+  }
+  if (base.length > 10) base = base.slice(0, 10);
+  while (base.length < 5) base += 'x';
+
+  const prefix = base.slice(0, 7);
+  const rand3 = () => String(Math.floor(100 + Math.random() * 900));
+  return [base, `${prefix}${rand3()}`, `${prefix}${rand3()}`, `nrovip${rand3()}`];
 }
 
 /**
@@ -1360,6 +1397,81 @@ export class NroPuller {
     return true;
   }
 
+  async _handleLoginErrorText(text) {
+    if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
+      const shortVer = shortVersionLabel(this.version);
+      throw new ConnectionLostError(`Server yêu cầu version mới hơn, thử ${shortVer}`);
+    }
+    const cooldownSec = parseLoginCooldownSeconds(text);
+    if (cooldownSec > 0 && this.options.reconnect) {
+      const targetWaitSec = cooldownSec + 3;
+      const extraMs = Math.max(0, (targetWaitSec - this.options.reconnectWait) * 1000);
+      this.onLog(`Server yêu cầu chờ hồi phiên (${text}), đóng phiên & đợi ${targetWaitSec}s rồi thử lại...`);
+      if (this.session) {
+        this.session.close();
+        this.session = null;
+      }
+      if (extraMs > 0) {
+        await this._sleep(extraMs);
+      }
+      throw new ConnectionLostError(`Chờ hồi phiên đăng nhập (${text})`);
+    }
+    throw new PullAbortedError(`Đăng nhập thất bại: ${text}`);
+  }
+
+  async _autoCreateChar(user) {
+    const candidates = buildCandidateCharNames(user);
+    for (let i = 0; i < candidates.length; i++) {
+      const charName = candidates[i];
+      this.onLog(`Tài khoản chưa có nhân vật, đang tạo nhân vật "${charName}"...`);
+      this.info.text = `Tạo NV ${charName}...`;
+      this._report();
+      this.session.createChar(charName, 0, 64);
+
+      const waitStart = Date.now();
+      let rejectedReason = null;
+      let enteredWorld = false;
+      while (Date.now() - waitStart < 4500) {
+        this._checkCancelled();
+        if (this.session.closed) {
+          throw new ConnectionLostError('Server đóng kết nối khi tạo nhân vật');
+        }
+        const m = await this.session.take(200);
+        if (!m) {
+          if (enteredWorld) break;
+          continue;
+        }
+        if (isPreLoginHandshakeMsg(m)) continue;
+        if (m.command === -26 || m.command === -101) {
+          rejectedReason = readMessageText(m);
+          break;
+        }
+        if (m.command === 2) {
+          rejectedReason = 'Server yêu cầu chọn tên nhân vật khác';
+          break;
+        }
+        if (
+          m.command === -24 ||
+          m.command === -30 ||
+          m.command === -42 ||
+          m.command === -77 ||
+          m.command === 50 ||
+          m.command === -29
+        ) {
+          enteredWorld = true;
+        }
+      }
+
+      if (enteredWorld && !rejectedReason) {
+        this.onLog(`Đã tạo nhân vật "${charName}" thành công!`);
+        return;
+      }
+      if (rejectedReason && i + 1 === candidates.length) {
+        throw new PullAbortedError(`Không tạo được nhân vật tự động: ${rejectedReason}`);
+      }
+    }
+  }
+
   async _performLogin(user, pass, loginType = 0) {
     const modeTag = loginType === 1 ? `Guest ${user}` : user;
     this.info.text = `Đăng nhập ${modeTag}...`;
@@ -1382,15 +1494,15 @@ export class NroPuller {
         continue;
       }
       if (msg.command === -26 || msg.command === -101) {
-        const text = readMessageText(msg);
-        if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
-          const shortVer = shortVersionLabel(this.version);
-          throw new ConnectionLostError(`Server yêu cầu version mới hơn, thử ${shortVer}`);
-        }
-        throw new PullAbortedError(`Đăng nhập thất bại: ${text}`);
+        await this._handleLoginErrorText(readMessageText(msg));
       }
       if (msg.command === 122) {
         throw new PullAbortedError('Tài khoản đang có phiên đăng nhập khác');
+      }
+      if (msg.command === 2 && this.options.autoCreateChar !== false) {
+        await this._autoCreateChar(user);
+        gotResponse = true;
+        break;
       }
       gotResponse = true;
     }
@@ -1408,12 +1520,10 @@ export class NroPuller {
       }
       const msg = await this.session.take(100);
       if (msg && (msg.command === -26 || msg.command === -101)) {
-        const text = readMessageText(msg);
-        if (/phiên bản.*cũ|cập nhật/i.test(text) && this._nextVersion()) {
-          const shortVer = shortVersionLabel(this.version);
-          throw new ConnectionLostError(`Server yêu cầu version mới hơn, thử ${shortVer}`);
-        }
-        throw new PullAbortedError(`Đăng nhập thất bại: ${text}`);
+        await this._handleLoginErrorText(readMessageText(msg));
+      }
+      if (msg && msg.command === 2 && this.options.autoCreateChar !== false) {
+        await this._autoCreateChar(user);
       }
     }
 

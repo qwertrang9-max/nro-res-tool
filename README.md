@@ -7,10 +7,10 @@ Công cụ kéo tài nguyên (`ImgSources`, `ImgByName`, `Icon`, `BgItem`, `Effe
 - **Tương thích giao thức NRO & các server biến thể (SV Băng Giá, Girlkun75, J2ME, Unity)**:
   - Bắt tay key XOR (`CMD -27`), mã hoá luồng đọc/ghi, gói tin lớn 3 byte, Modified UTF-8.
   - Hỗ trợ cả **TCP thuần** lẫn **WebSocket (`ws://` / `wss://`)**, tự động ánh xạ `game.nrobang.xyz` → `wss://nrobang.xyz/game-ws`.
-  - Kéo đủ 3 chế độ: **Session** (không cần tài khoản), **Account** (đăng nhập tài khoản, tự thử danh sách version `2.3.7` → `2.4.7` → `2.5.1` → `2.6.1` → `2.6.7` → `2.7.9`), và **Guest / Chơi mới (`userAo`)** (`CMD -29` sub `1`).
+  - Kéo đủ 3 chế độ: **Session** (không cần tài khoản), **Account** (tự động tạo nhân vật nếu tài khoản mới chưa có nhân vật `CMD 2`, tự chờ hồi phiên `Vui lòng chờ Xs` khi chuyển zoom, và tự thử danh sách version `2.3.7` → `2.4.7` → `2.5.1` → `2.6.1` → `2.6.7` → `2.7.9`), và **Guest / Chơi mới (`userAo`)** (`CMD -29` sub `1`).
   - Tự động **khôi phục header PNG bị xáo trộn** ngay khi lưu hoặc nạp vào Kho Res: hỗ trợ cả PNG bị đảo ngược `N` byte đầu (VD: đảo 51 byte đầu trên một số server Girlkun/Unity) lẫn mặt nạ XOR 7 byte J2ME (`cRBC...`).
   - Tự động nhận diện packet `Monster` 1 byte / 2 byte, xử lý gói `Mob` không kèm byte cờ `frame` cuối, và tự phát hiện byte `loop` tuỳ chọn trong gói `Effect` (`CMD -66`).
-  - Hỗ trợ `sendDelay` (mặc định `22ms` cho WebSocket) và kéo tuần tự từng zoom (`sequentialZooms`) để tránh flood/rate-limit qua Cloudflare; tự kết nối lại và **tiếp tục đúng ID còn thiếu** khi rớt mạng.
+  - Hỗ trợ `sendDelay` (mặc định `22ms` cho WebSocket) và kéo tuần tự từng zoom (`sequentialZooms`, tự bật cho cả WebSocket lẫn chế độ `Account`); tự kết nối lại và **tiếp tục đúng ID còn thiếu** khi rớt mạng.
   - Tự dò `ImgByName` (`mount_`, `aura_`, `set_eff_`, `hat_sau_`, `Skills_`, `banner_`, `log_`) + danh sách tên tuỳ chỉnh.
   - Hỗ trợ `Monster` (`DataMonster_*`, `ImageMonster_*.png`, `frameHT_NEWBOSS_*`).
 - **Chạy trực tiếp trên GitHub Actions**:

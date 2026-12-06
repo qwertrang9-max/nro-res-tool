@@ -1515,6 +1515,9 @@ function bindEvents() {
   };
 
   $('cboMode').onchange = () => {
+    if ($('cboMode').value === 'account' && !$('chkSequentialZooms').checked) {
+      $('chkSequentialZooms').checked = true;
+    }
     updateAccountFieldState();
     saveSettings();
   };

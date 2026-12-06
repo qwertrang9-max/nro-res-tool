@@ -50,6 +50,8 @@ export function startMockNroServer({
   validPass = 'secret123',
   allowGuest = false,
   silentGuest = false,
+  requireCreateChar = false,
+  loginCooldownOnce = false,
   sendPreLoginHandshake = false,
   duplicateImgSourceOverwrite = false,
   guestUser = 'user_ao_999',
@@ -66,6 +68,10 @@ export function startMockNroServer({
   let droppedBgOnce = false;
   let droppedImgSourcesOnce = false;
   let guestCreatedCount = 0;
+  let charCreated = !requireCreateChar;
+  let rejectedFirstCharName = false;
+  let loginSuccessCount = 0;
+  let sentCooldownOnce = false;
   const activeSockets = new Set();
   const wirePng =
     reversePngPrefixLen > 0
@@ -81,7 +87,8 @@ export function startMockNroServer({
     let readIdx = 0;
     let writeIdx = 0;
     let versionInt = 247;
-    let loggedIn = !requireAccount;
+    let authUserOk = !requireAccount;
+    let loggedIn = !requireAccount && charCreated;
 
     let buf = Buffer.alloc(0);
 
@@ -181,10 +188,45 @@ export function startMockNroServer({
           const normalOk = user === validUser && pass === validPass;
           const guestOk = allowGuest && loginType === 1 && user === guestUser && pass === guestPass;
           if (normalOk || guestOk) {
-            loggedIn = true;
-            sendMsg(-29, new NroWriter().byte(1).data());
+            if (loginCooldownOnce && loginSuccessCount >= 1 && !sentCooldownOnce) {
+              sentCooldownOnce = true;
+              sendMsg(-26, new NroWriter().utf('Vui lòng chờ 2s').data());
+              setTimeout(() => socket.destroy(), 10);
+              return;
+            }
+            loginSuccessCount++;
+            authUserOk = true;
+            if (!charCreated) {
+              sendMsg(2, null); // CREATE_PLAYER
+            } else {
+              loggedIn = true;
+              sendMsg(-29, new NroWriter().byte(1).data());
+            }
           } else {
             sendMsg(-26, new NroWriter().utf('Sai tài khoản hoặc mật khẩu').data());
+          }
+        }
+        return;
+      }
+
+      if (msg.command === -28 && authUserOk && !charCreated) {
+        const r = msg.reader();
+        const sub = r.byte();
+        if (sub === 2) {
+          const charName = r.utf();
+          const gender = r.byte();
+          const hair = r.byte();
+          if (!rejectedFirstCharName) {
+            rejectedFirstCharName = true;
+            sendMsg(-26, new NroWriter().utf('Tên nhân vật đã tồn tại').data());
+            return;
+          }
+          if (/^[a-z0-9]{5,10}$/.test(charName) && gender === 0 && hair === 64) {
+            charCreated = true;
+            loggedIn = true;
+            sendMsg(-24, new Uint8Array([1, 2, 3, 4]));
+          } else {
+            sendMsg(-26, new NroWriter().utf('Tên hoặc tóc không hợp lệ').data());
           }
         }
         return;

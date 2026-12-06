@@ -979,7 +979,60 @@ async function testGuestModeReversedPngAndEffectLoopAutoDetect() {
     silentGuestSrv.close();
   }
 
-  console.log('✓ Guest (userAo) login, pre-login handshake filter, 51-byte reversed PNG unscrambling, & Effect loop-byte auto-detection passed');
+  // 4) Account mode defaults sequentialZooms=true, auto-creates character on CMD 2, and retries "Vui lòng chờ 2s" cooldown across zooms
+  const accDefaultOpts = normalizeOptions({ host: '127.0.0.1', port: 14448, mode: 'account' });
+  assert.equal(accDefaultOpts.sequentialZooms, true);
+
+  const { server: autoCharSrv, port: autoCharPort } = await startMockNroServer({
+    requireAccount: true,
+    validUser: 'admin_new',
+    validPass: 'pass123',
+    requireCreateChar: true,
+    loginCooldownOnce: true,
+    reversePngPrefixLen: 51,
+  });
+  const tmpAutoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nro-autochar-test-'));
+  try {
+    const code = await runCli(
+      [
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(autoCharPort),
+        '--mode',
+        'account',
+        '--user',
+        'admin_new',
+        '--pass',
+        'pass123',
+        '--zooms',
+        '1,4',
+        '--types',
+        'Icon',
+        '--ranges',
+        'icon:0-1',
+        '--advanced',
+        'version=Pc platform xxx|2.3.7,sessions=1,reconnect=1,reconnectwait=1,window=8,timeout=600',
+        '--out',
+        path.join(tmpAutoDir, 'res'),
+      ],
+      { ...process.env }
+    );
+    assert.equal(code, 0);
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(tmpAutoDir, 'res/x1/icon/1.png'))),
+      SAMPLE_PNG
+    );
+    assert.deepEqual(
+      new Uint8Array(await fs.readFile(path.join(tmpAutoDir, 'res/x4/icon/1.png'))),
+      SAMPLE_PNG
+    );
+  } finally {
+    await fs.rm(tmpAutoDir, { recursive: true, force: true });
+    autoCharSrv.close();
+  }
+
+  console.log('✓ Guest (userAo) login, CMD 2 auto-char, login cooldown retry, 51-byte reversed PNG unscrambling, & Effect loop-byte auto-detection passed');
 }
 
 async function main() {
